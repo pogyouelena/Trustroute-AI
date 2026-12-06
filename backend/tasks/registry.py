@@ -1,12 +1,15 @@
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import partial
 from threading import Lock, RLock
 
 from backend.models.task import TaskStatus
 from backend.models.task_record import TaskRecord
+from backend.tasks.state_machine import prepare_transition
 
 
-_PROTECTED_FIELDS = frozenset({"request", "created_at", "updated_at", "task_version"})
+_PROTECTED_FIELDS = frozenset({"request", "created_at", "updated_at", "task_version", "status"})
 
 
 class TaskNotFound(KeyError):
@@ -81,7 +84,32 @@ class TaskRegistry:
     def update_task(
         self, task_id: str, expected_version: int, **changes: object,
     ) -> TaskRecord:
-        """Validate and commit one update against the expected version."""
+        """Update task metadata. Lifecycle changes go through transition_task."""
+        return self._commit_update(task_id, expected_version, changes)
+
+    def transition_task(
+        self,
+        task_id: str,
+        expected_version: int,
+        target_status: TaskStatus,
+        **changes: object,
+    ) -> TaskRecord:
+        """Validate and commit a lifecycle transition against the expected version."""
+        return self._commit_update(
+            task_id,
+            expected_version,
+            changes,
+            prepare=partial(prepare_transition, target_status=target_status),
+        )
+
+    def _commit_update(
+        self,
+        task_id: str,
+        expected_version: int,
+        changes: dict[str, object],
+        *,
+        prepare: Callable[[TaskRecord, dict[str, object], datetime], None] | None = None,
+    ) -> TaskRecord:
         with self._lock:
             task_lock = self._task_locks.get(task_id)
             if task_lock is None:
@@ -107,10 +135,13 @@ class TaskRegistry:
             detached_changes = deepcopy(changes)
             # Preserve unchanged Python payloads that model_dump would serialize.
             detached_changes.setdefault("result", working.result)
+            now = datetime.now(timezone.utc)
+            if prepare is not None:
+                prepare(working, detached_changes, now)
             updated = working.with_updates(
                 request=working.request,
                 task_version=current.task_version + 1,
-                updated_at=datetime.now(timezone.utc),
+                updated_at=now,
                 **detached_changes,
             )
             snapshot = updated.model_copy(deep=True)

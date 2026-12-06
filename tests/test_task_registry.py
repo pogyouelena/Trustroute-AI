@@ -139,12 +139,11 @@ def test_update_task_commits_related_fields_and_increments_version_once():
     updated = registry.update_task(
         original.task_id,
         expected_version=4,
-        status=TaskStatus.SCHEDULED,
         selected_node_id="worker-01",
         selected_trust_version=0,
     )
 
-    assert updated.status is TaskStatus.SCHEDULED
+    assert updated.status is original.status
     assert (updated.selected_node_id, updated.selected_trust_version) == ("worker-01", 0)
     assert updated.task_version == 5
     assert updated.updated_at > original.updated_at
@@ -159,10 +158,10 @@ def test_update_task_commits_related_fields_and_increments_version_once():
 def test_update_task_rejects_a_stale_version():
     registry = TaskRegistry()
     task = registry.create_task(make_record())
-    winner = registry.update_task(task.task_id, expected_version=0, status=TaskStatus.RUNNING)
+    winner = registry.update_task(task.task_id, expected_version=0, error_code="first-update")
 
     with pytest.raises(TaskVersionConflict) as error:
-        registry.update_task(task.task_id, expected_version=0, status=TaskStatus.CANCELLED)
+        registry.update_task(task.task_id, expected_version=0, error_code="stale-update")
 
     assert error.value.task_id == task.task_id
     assert error.value.expected_version == 0
@@ -172,7 +171,7 @@ def test_update_task_rejects_a_stale_version():
 
 def test_update_task_raises_for_an_unknown_id():
     with pytest.raises(TaskNotFound) as error:
-        TaskRegistry().update_task("missing-task", expected_version=0, status=TaskStatus.RUNNING)
+        TaskRegistry().update_task("missing-task", expected_version=0, started_at=STARTED_AT)
 
     assert error.value.task_id == "missing-task"
 
@@ -194,7 +193,7 @@ def test_invalid_update_preserves_entire_record_and_version(invalid_changes):
 
     with pytest.raises(ValidationError):
         registry.update_task(
-            original.task_id, expected_version=0, status=TaskStatus.RUNNING, **invalid_changes,
+            original.task_id, expected_version=0, started_at=STARTED_AT, **invalid_changes,
         )
 
     assert registry.get_task(original.task_id) == original
@@ -212,7 +211,7 @@ def test_failed_update_does_not_publish_changes_to_working_data(monkeypatch):
     monkeypatch.setattr(TaskRecord, "with_updates", fail_validation)
 
     with pytest.raises(ValueError, match="simulated validation failure"):
-        registry.update_task(original.task_id, expected_version=0, status=TaskStatus.RUNNING)
+        registry.update_task(original.task_id, expected_version=0, started_at=STARTED_AT)
 
     assert registry.get_task(original.task_id) == original
 
@@ -250,7 +249,7 @@ def test_update_task_rejects_invalid_version_arguments(invalid_version):
 
 def test_updated_result_is_detached_from_update_input_and_returned_record():
     registry = TaskRegistry()
-    original = registry.create_task(make_record())
+    original = registry.create_task(make_record(status=TaskStatus.COMPLETED))
     result = TaskResult(
         task_id=original.task_id,
         status=TaskStatus.COMPLETED,
@@ -259,7 +258,7 @@ def test_updated_result_is_detached_from_update_input_and_returned_record():
     )
 
     updated = registry.update_task(
-        original.task_id, expected_version=0, status=TaskStatus.COMPLETED, result=result,
+        original.task_id, expected_version=0, result=result,
     )
     result.output["items"].append("changed input")
     updated.result.output["items"].append("changed returned result")
@@ -291,7 +290,7 @@ def test_concurrent_updates_of_one_task_allow_one_winner_and_preserve_changes_on
     registry = TaskRegistry()
     task = registry.create_task(make_record())
     start = Barrier(2, timeout=5)
-    updates = [{"status": TaskStatus.RUNNING}, {"started_at": STARTED_AT}]
+    updates = [{"error_code": "recorded-error"}, {"started_at": STARTED_AT}]
 
     def attempt(changes):
         start.wait()
@@ -322,7 +321,7 @@ def test_concurrent_updates_of_one_task_allow_one_winner_and_preserve_changes_on
         task.task_id, expected_version=conflict.actual_version, **losing_changes,
     )
     assert retried.task_version == 2
-    assert retried.status is TaskStatus.RUNNING
+    assert retried.error_code == "recorded-error"
     assert retried.started_at == STARTED_AT
     assert registry.get_task(task.task_id) == retried
 
@@ -342,16 +341,16 @@ def test_different_tasks_can_run_update_validation_independently(monkeypatch):
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         first_update = workers.submit(
-            registry.update_task, first.task_id, expected_version=0, status=TaskStatus.RUNNING,
+            registry.update_task, first.task_id, expected_version=0, error_code="first-error",
         )
         second_update = workers.submit(
-            registry.update_task, second.task_id, expected_version=0, status=TaskStatus.CANCELLED,
+            registry.update_task, second.task_id, expected_version=0, error_code="second-error",
         )
         updated_first = first_update.result(timeout=10)
         updated_second = second_update.result(timeout=10)
 
     assert updated_first.task_version == updated_second.task_version == 1
-    assert updated_first.status is TaskStatus.RUNNING
-    assert updated_second.status is TaskStatus.CANCELLED
+    assert updated_first.error_code == "first-error"
+    assert updated_second.error_code == "second-error"
     assert registry.get_task(first.task_id) == updated_first
     assert registry.get_task(second.task_id) == updated_second
