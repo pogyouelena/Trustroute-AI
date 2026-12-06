@@ -13,6 +13,14 @@ class TrustTransitionError(ValueError):
     """Raised when an invalid trust transition is requested."""
 
 
+class InvalidTrustTransition(TrustTransitionError):
+    """The node's current status does not allow the requested action."""
+
+
+class InvalidTrustConfiguration(TrustTransitionError):
+    """A requested trust update contains invalid configuration."""
+
+
 class TrustManager:
     """
     Controls trust state transitions.
@@ -39,16 +47,16 @@ class TrustManager:
         if value is None:
             return datetime.now(timezone.utc)
 
-        if (
-            not isinstance(value, datetime)
-            or value.tzinfo is None
-            or value.utcoffset() is None
-        ):
-            raise TrustTransitionError(
-                "Timestamp must be timezone-aware"
-            )
+        if isinstance(value, datetime):
+            try:
+                if value.utcoffset() is not None:
+                    return value.astimezone(timezone.utc)
+            except (OverflowError, ValueError):
+                raise InvalidTrustConfiguration(
+                    "Timestamp must be representable in UTC"
+                ) from None
 
-        return value.astimezone(timezone.utc)
+        raise InvalidTrustConfiguration("Timestamp must be timezone-aware")
 
     @staticmethod
     def _required_text(
@@ -57,14 +65,14 @@ class TrustManager:
     ) -> str:
 
         if not isinstance(value, str):
-            raise TrustTransitionError(
+            raise InvalidTrustConfiguration(
                 f"{field_name} must be a string"
             )
 
         value = value.strip()
 
         if not value or len(value) > 200:
-            raise TrustTransitionError(
+            raise InvalidTrustConfiguration(
                 f"Invalid {field_name}"
             )
 
@@ -78,7 +86,7 @@ class TrustManager:
 
         if trust.status != expected:
 
-            raise TrustTransitionError(
+            raise InvalidTrustTransition(
                 f"Invalid transition: "
                 f"{trust.status.value} -> requested action "
                 f"requires {expected.value}"
@@ -90,7 +98,7 @@ class TrustManager:
     ) -> list[DataClassification]:
 
         if isinstance(values, (str, DataClassification)):
-            raise TrustTransitionError(
+            raise InvalidTrustConfiguration(
                 "Data classes must be provided as a collection"
             )
 
@@ -101,12 +109,12 @@ class TrustManager:
             ))
 
         except (ValueError, TypeError):
-            raise TrustTransitionError(
+            raise InvalidTrustConfiguration(
                 "Invalid data classification"
             ) from None
 
         if not result:
-            raise TrustTransitionError(
+            raise InvalidTrustConfiguration(
                 "At least one data class must be authorized"
             )
 
@@ -156,10 +164,12 @@ class TrustManager:
 
         timestamp = self._timestamp(now)
 
+        if expires_at is None:
+            raise InvalidTrustConfiguration("Trust expiration is required")
         expiry = self._timestamp(expires_at)
 
         if expiry <= timestamp:
-            raise TrustTransitionError(
+            raise InvalidTrustConfiguration(
                 "Trust expiration must be in the future"
             )
 

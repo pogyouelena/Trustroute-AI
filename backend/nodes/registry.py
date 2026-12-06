@@ -1,8 +1,10 @@
 
 import time
 
-from threading import RLock
-from typing import Callable
+from collections.abc import Callable, Iterable
+from datetime import datetime
+from functools import partial
+from threading import Lock, RLock
 
 from backend.models.identity import NodeIdentity
 from backend.models.node import ComputeNode
@@ -10,10 +12,33 @@ from backend.models.node import ComputeNode
 from backend.models.runtime_state import (
     ResourceSnapshot
 )
+from backend.models.trust_state import DataClassification, NodeTrust
 
 from backend.monitoring.runtime_manager import (
     RuntimeManager
 )
+from backend.security.trust_manager import InvalidTrustConfiguration, TrustManager
+
+
+class NodeNotFound(KeyError):
+    """The trust update targets an unregistered node."""
+
+    def __init__(self, node_id: str):
+        super().__init__(node_id)
+        self.node_id = node_id
+
+
+class VersionConflict(ValueError):
+    """The expected trust version no longer matches the stored version."""
+
+    def __init__(self, node_id: str, expected_version: int, actual_version: int):
+        super().__init__(
+            f"Trust version conflict for {node_id}: "
+            f"expected {expected_version}, current {actual_version}"
+        )
+        self.node_id = node_id
+        self.expected_version = expected_version
+        self.actual_version = actual_version
 
 
 class NodeRegistry:
@@ -26,6 +51,7 @@ class NodeRegistry:
     ):
 
         self._nodes: dict[str, ComputeNode] = {}
+        self._trust_locks: dict[str, Lock] = {}
 
         self._heartbeat_times: dict[str, float] = {}
 
@@ -36,6 +62,7 @@ class NodeRegistry:
         self._heartbeat_timeout = heartbeat_timeout
 
         self._runtime_manager = RuntimeManager()
+        self._trust_manager = TrustManager()
 
     def register(
         self,
@@ -55,9 +82,111 @@ class NodeRegistry:
                 identity=identity.model_copy(deep=True)
             )
 
+            self._trust_locks[node_id] = Lock()
             self._nodes[node_id] = node
 
             return node.model_copy(deep=True)
+
+    def approve_node(
+        self,
+        node_id: str,
+        *,
+        expected_version: int,
+        approved_by: str,
+        allowed_data_classes: Iterable[DataClassification | str],
+        expires_at: datetime,
+        reason: str = "Node approved",
+    ) -> ComputeNode:
+        return self._update_trust(
+            node_id,
+            expected_version,
+            partial(
+                self._trust_manager.approve,
+                approved_by=approved_by,
+                allowed_data_classes=allowed_data_classes,
+                expires_at=expires_at,
+                reason=reason,
+            ),
+        )
+
+    def reject_node(
+        self,
+        node_id: str,
+        *,
+        expected_version: int,
+        rejected_by: str,
+        reason: str,
+    ) -> ComputeNode:
+        return self._update_trust(
+            node_id,
+            expected_version,
+            partial(self._trust_manager.reject, rejected_by=rejected_by, reason=reason),
+        )
+
+    def request_review(
+        self,
+        node_id: str,
+        *,
+        expected_version: int,
+        requested_by: str,
+        reason: str = "Re-review requested",
+    ) -> ComputeNode:
+        return self._update_trust(
+            node_id,
+            expected_version,
+            partial(
+                self._trust_manager.request_review,
+                requested_by=requested_by,
+                reason=reason,
+            ),
+        )
+
+    def revoke_node(
+        self,
+        node_id: str,
+        *,
+        expected_version: int,
+        revoked_by: str,
+        reason: str,
+    ) -> ComputeNode:
+        return self._update_trust(
+            node_id,
+            expected_version,
+            partial(self._trust_manager.revoke, revoked_by=revoked_by, reason=reason),
+        )
+
+    def _update_trust(
+        self,
+        node_id: str,
+        expected_version: int,
+        transition: Callable[[NodeTrust], NodeTrust],
+    ) -> ComputeNode:
+        with self._lock:
+            node = self._nodes.get(node_id)
+            if node is None:
+                raise NodeNotFound(node_id)
+            trust_lock = self._trust_locks[node_id]
+
+        # Wait for the node lock without holding the registry lock.
+        with trust_lock:
+            with self._lock:
+                current_trust = node.trust
+
+            if type(expected_version) is not int or expected_version < 0:
+                raise InvalidTrustConfiguration(
+                    "expected_version must be a non-negative integer"
+                )
+            if current_trust.version != expected_version:
+                raise VersionConflict(node_id, expected_version, current_trust.version)
+
+            updated_trust = transition(current_trust.model_copy(deep=True))
+
+            with self._lock:
+                # Build the detached response using the latest runtime before committing.
+                snapshot = node.model_copy(deep=True)
+                snapshot.trust = updated_trust.model_copy(deep=True)
+                node.trust = updated_trust
+                return snapshot
 
     def _refresh_runtime(self, node_id: str):
 
