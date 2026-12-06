@@ -1,0 +1,84 @@
+# ==========================================
+# TrustRoute AI - Git Ignore Configuration
+# ==========================================
+
+# Python virtual environment
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# API keys and environment variables
+.env
+.env.*
+!.env.example
+!.env.worker.example
+
+# Security credentials
+secrets/
+credentials/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local sensitive configuration
+configs/secrets.yaml
+configs/secrets.json
+configs/secrets.toml
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+
+# Logs and audit records
+logs/
+*.log
+*.jsonl
+results/logs/
+
+# Runtime temporary files
+tmp/
+temp/
+*.tmp
+*.pid
+
+# Test coverage
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/
+
+# IDE
+.vscode/
+.idea/
+
+# AI model files
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.gguf
+
+# Operating system
+.DS_Store
+Thumbs.db
+Desktop.ini

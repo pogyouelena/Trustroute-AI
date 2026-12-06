@@ -1,0 +1,48 @@
+
+from datetime import datetime, timezone
+from enum import Enum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class TrustStatus(str, Enum):
+    PENDING = "pending"
+    TRUSTED = "trusted"
+    UNTRUSTED = "untrusted"
+    REVOKED = "revoked"
+
+
+class DataClassification(str, Enum):
+    PUBLIC = "public"
+    INTERNAL = "internal"
+    CONFIDENTIAL = "confidential"
+    RESTRICTED = "restricted"
+
+
+class NodeTrust(BaseModel):
+    """Security and trust information of a compute node."""
+
+    model_config = ConfigDict(
+    extra="forbid",
+    validate_assignment=True
+)
+
+    status: TrustStatus = TrustStatus.PENDING
+
+    allowed_data_classes: list[DataClassification] = Field(
+        default_factory=list
+    )
+
+    verified_at: datetime | None = None
+
+    expires_at: datetime | None = None
+
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+
+    verified_by: str | None = None
+
+    reason: str = "Awaiting verification"
+
+    version: int = Field(default=0, ge=0)
