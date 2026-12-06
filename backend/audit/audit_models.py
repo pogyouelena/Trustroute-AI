@@ -24,6 +24,8 @@ class AuditActorType(str, Enum):
 
 
 class AuditAction(str, Enum):
+    TRUST_LIST = "trust.list"
+    TRUST_GET = "trust.get"
     TRUST_APPROVE = "trust.approve"
     TRUST_REJECT = "trust.reject"
     TRUST_REQUEST_REVIEW = "trust.request_review"
@@ -58,8 +60,11 @@ class AuditErrorCode(str, Enum):
     INTERNAL_ERROR = "internal_error"
 
 
-_ActorID = Annotated[
-    str, StringConstraints(strict=True, min_length=1, max_length=200, pattern=r"^[\w.@-]+$")
+AuditActorID = Annotated[
+    str,
+    StringConstraints(
+        strict=True, min_length=1, max_length=200, pattern=r"^[\w.@-]+(?: [\w.@-]+)*$",
+    ),
 ]
 _NodeID = Annotated[
     str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
@@ -76,9 +81,10 @@ class AuditEvent(BaseModel):
 
     event_id: UUID4 = Field(default_factory=uuid4)
     timestamp: AwareDatetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    actor_id: _ActorID | None = None
+    actor_id: AuditActorID | None = None
     actor_type: AuditActorType
     action: AuditAction
+    attempted_action: AuditAction | None = None
     node_id: _NodeID | None = None
     previous_status: TrustStatus | None = None
     new_status: TrustStatus | None = None
@@ -123,8 +129,10 @@ class AuditEvent(BaseModel):
         elif self.action is AuditAction.ADMIN_FAILURE:
             if not anonymous or not failed:
                 raise ValueError("Admin authentication failure requires an anonymous actor")
-        elif anonymous or self.node_id is None:
-            raise ValueError("Trust events require an identified actor and node_id")
+        elif anonymous:
+            raise ValueError("Trust events require an identified actor")
+        elif not failed and self.action is not AuditAction.TRUST_LIST and self.node_id is None:
+            raise ValueError("Successful node-specific trust events require node_id")
 
         if self.action in (
             AuditAction.TRUST_VERSION_CONFLICT, AuditAction.TRUST_TRANSITION_FAILURE,

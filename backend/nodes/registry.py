@@ -2,6 +2,7 @@
 import time
 
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from threading import Lock, RLock
@@ -12,7 +13,7 @@ from backend.models.node import ComputeNode
 from backend.models.runtime_state import (
     ResourceSnapshot
 )
-from backend.models.trust_state import DataClassification, NodeTrust
+from backend.models.trust_state import DataClassification, NodeTrust, TrustStatus
 
 from backend.monitoring.runtime_manager import (
     RuntimeManager
@@ -39,6 +40,14 @@ class VersionConflict(ValueError):
         self.node_id = node_id
         self.expected_version = expected_version
         self.actual_version = actual_version
+
+
+@dataclass
+class TrustUpdateObservation:
+    """The pre-update trust state observed under the node lock for one operation."""
+
+    previous_status: TrustStatus | None = None
+    previous_version: int | None = None
 
 
 class NodeRegistry:
@@ -96,6 +105,7 @@ class NodeRegistry:
         allowed_data_classes: Iterable[DataClassification | str],
         expires_at: datetime,
         reason: str = "Node approved",
+        observation: TrustUpdateObservation | None = None,
     ) -> ComputeNode:
         return self._update_trust(
             node_id,
@@ -107,6 +117,7 @@ class NodeRegistry:
                 expires_at=expires_at,
                 reason=reason,
             ),
+            observation=observation,
         )
 
     def reject_node(
@@ -116,11 +127,13 @@ class NodeRegistry:
         expected_version: int,
         rejected_by: str,
         reason: str,
+        observation: TrustUpdateObservation | None = None,
     ) -> ComputeNode:
         return self._update_trust(
             node_id,
             expected_version,
             partial(self._trust_manager.reject, rejected_by=rejected_by, reason=reason),
+            observation=observation,
         )
 
     def request_review(
@@ -130,6 +143,7 @@ class NodeRegistry:
         expected_version: int,
         requested_by: str,
         reason: str = "Re-review requested",
+        observation: TrustUpdateObservation | None = None,
     ) -> ComputeNode:
         return self._update_trust(
             node_id,
@@ -139,6 +153,7 @@ class NodeRegistry:
                 requested_by=requested_by,
                 reason=reason,
             ),
+            observation=observation,
         )
 
     def revoke_node(
@@ -148,11 +163,13 @@ class NodeRegistry:
         expected_version: int,
         revoked_by: str,
         reason: str,
+        observation: TrustUpdateObservation | None = None,
     ) -> ComputeNode:
         return self._update_trust(
             node_id,
             expected_version,
             partial(self._trust_manager.revoke, revoked_by=revoked_by, reason=reason),
+            observation=observation,
         )
 
     def _update_trust(
@@ -160,7 +177,12 @@ class NodeRegistry:
         node_id: str,
         expected_version: int,
         transition: Callable[[NodeTrust], NodeTrust],
+        *,
+        observation: TrustUpdateObservation | None = None,
     ) -> ComputeNode:
+        if observation is not None:
+            observation.previous_status = None
+            observation.previous_version = None
         with self._lock:
             node = self._nodes.get(node_id)
             if node is None:
@@ -171,6 +193,10 @@ class NodeRegistry:
         with trust_lock:
             with self._lock:
                 current_trust = node.trust
+
+            if observation is not None:
+                observation.previous_status = current_trust.status
+                observation.previous_version = current_trust.version
 
             if type(expected_version) is not int or expected_version < 0:
                 raise InvalidTrustConfiguration(
@@ -239,12 +265,15 @@ class NodeRegistry:
 
     def get(
         self,
-        node_id: str
+        node_id: str,
+        *,
+        refresh_runtime: bool = True,
     ) -> ComputeNode | None:
 
         with self._lock:
 
-            self._refresh_runtime(node_id)
+            if refresh_runtime:
+                self._refresh_runtime(node_id)
 
             node = self._nodes.get(node_id)
 
@@ -253,13 +282,13 @@ class NodeRegistry:
 
             return node.model_copy(deep=True)
 
-    def list_nodes(self) -> list[ComputeNode]:
+    def list_nodes(self, *, refresh_runtime: bool = True) -> list[ComputeNode]:
 
         with self._lock:
 
-            for node_id in self._nodes:
-
-                self._refresh_runtime(node_id)
+            if refresh_runtime:
+                for node_id in self._nodes:
+                    self._refresh_runtime(node_id)
 
             return [
                 node.model_copy(deep=True)

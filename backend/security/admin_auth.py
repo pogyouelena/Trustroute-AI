@@ -7,12 +7,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from backend.core.config import AdminCredentials
 
 
-_admin_bearer = HTTPBearer(scheme_name="AdminBearer", auto_error=False)
+admin_bearer = HTTPBearer(scheme_name="AdminBearer", auto_error=False)
 
 
 def require_admin(
     request: Request,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_admin_bearer)],
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(admin_bearer)],
 ) -> str:
     """Return the server-configured admin ID after authenticating the request."""
     admin: AdminCredentials | None = getattr(request.app.state, "admin_credentials", None)
