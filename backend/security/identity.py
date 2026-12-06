@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
 
@@ -9,7 +10,15 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Callable
 
+from backend.core.config import validate_unique_node_secrets
 from backend.models.identity import NodeIdentity
+from backend.security.execution_body import execution_body_digest
+
+
+EXECUTION_SIGNING_PURPOSES = frozenset({"worker_poll", "worker_start", "worker_result"})
+_PAYLOAD_PURPOSES = frozenset({"register", "heartbeat"}) | EXECUTION_SIGNING_PURPOSES
+_SIGNING_PURPOSES = _PAYLOAD_PURPOSES | {"identity"}
+_HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 # ======================================
@@ -60,12 +69,19 @@ def create_signature(
 ) -> str:
     """Generate an HMAC-SHA256 authentication code."""
 
-    if purpose in {"register", "heartbeat"}:
+    if not isinstance(purpose, str):
+        raise ValueError("Unknown authentication purpose")
+
+    if purpose in _PAYLOAD_PURPOSES:
 
         if not payload_digest:
             raise ValueError(
                 "Payload digest required"
             )
+        if purpose in EXECUTION_SIGNING_PURPOSES and (
+            not isinstance(payload_digest, str) or not _HEX_DIGEST.fullmatch(payload_digest)
+        ):
+            raise ValueError("Invalid execution payload digest")
 
         message = (
             f"trustroute-{purpose}-v1:"
@@ -111,19 +127,20 @@ class AuthenticationChallenge:
 
 class IdentityAuthenticator:
     """
-    Challenge-response authentication.
+    Challenge-response authentication for identity, registration, heartbeat and execution.
 
-    Supported purposes:
-    - identity
-    - register
-    - heartbeat
+    Credentials are copied at startup. Change the effective secret configuration
+    and restart the Controller to revoke or rotate a key.
     """
 
     def __init__(
         self,
         node_secrets: dict[str, str],
         challenge_ttl: int = 30,
-        clock: Callable[[], float] = time.monotonic
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        max_pending_challenges: int = 1024,
+        max_pending_per_node: int = 16,
     ):
 
         if challenge_ttl <= 0:
@@ -131,13 +148,22 @@ class IdentityAuthenticator:
                 "Invalid challenge TTL"
             )
 
+        if any(
+            type(limit) is not int or limit <= 0
+            for limit in (max_pending_challenges, max_pending_per_node)
+        ):
+            raise ValueError("Invalid pending challenge limit")
+
         self._node_secrets = dict(node_secrets)
+        validate_unique_node_secrets(self._node_secrets)
 
         self._challenges: dict[
             str, AuthenticationChallenge
         ] = {}
 
         self._challenge_ttl = challenge_ttl
+        self._max_pending_challenges = max_pending_challenges
+        self._max_pending_per_node = max_pending_per_node
 
         self._clock = clock
 
@@ -156,16 +182,12 @@ class IdentityAuthenticator:
 
         with self._lock:
 
-            if node_id not in self._node_secrets:
+            if not isinstance(node_id, str) or node_id not in self._node_secrets:
                 raise ValueError(
                     "Unknown node"
                 )
 
-            if purpose not in {
-                "identity",
-                "register",
-                "heartbeat"
-            }:
+            if not isinstance(purpose, str) or purpose not in _SIGNING_PURPOSES:
                 raise ValueError(
                     "Invalid challenge purpose"
                 )
@@ -180,6 +202,13 @@ class IdentityAuthenticator:
                 in self._challenges.items()
                 if challenge.expires_at > now
             }
+
+            if (
+                len(self._challenges) >= self._max_pending_challenges
+                or sum(challenge.node_id == node_id for challenge in self._challenges.values())
+                >= self._max_pending_per_node
+            ):
+                raise ValueError("Too many pending authentication challenges")
 
             # Generate a random one-time nonce
 
@@ -209,7 +238,45 @@ class IdentityAuthenticator:
         purpose: str = "identity",
         payload_digest: str = ""
     ) -> bool:
+        """Verify a proof against a digest recomputed by the caller."""
+        return self._verify_node_id(
+            node_id, nonce, signature, purpose=purpose, payload_digest=payload_digest,
+        ) is not None
 
+    def verify_execution(
+        self,
+        node_id: str,
+        nonce: str,
+        signature: str,
+        *,
+        purpose: str,
+        body: dict[str, object] | bytes,
+    ) -> str | None:
+        """Verify the complete operation body and return the authenticated node ID.
+
+        The caller must choose the purpose for the operation being handled.
+        Treat node_id as a credential selector and use the return value as identity.
+        """
+        if not isinstance(purpose, str) or purpose not in EXECUTION_SIGNING_PURPOSES:
+            return None
+        try:
+            digest = execution_body_digest(body)
+        except ValueError:
+            # A malformed body fails verification and still consumes a matching nonce.
+            digest = ""
+        return self._verify_node_id(node_id, nonce, signature, purpose=purpose, payload_digest=digest)
+
+    def _verify_node_id(
+        self,
+        node_id: str,
+        nonce: str,
+        signature: str,
+        *,
+        purpose: str,
+        payload_digest: str,
+    ) -> str | None:
+        if not isinstance(nonce, str):
+            return None
         with self._lock:
 
             challenge = self._challenges.get(nonce)
@@ -217,17 +284,17 @@ class IdentityAuthenticator:
             # Challenge must exist
 
             if challenge is None:
-                return False
+                return None
 
             # Challenge must belong to this node
 
-            if challenge.node_id != node_id:
-                return False
+            if not isinstance(node_id, str) or challenge.node_id != node_id:
+                return None
 
             # Authentication purpose must match
 
-            if challenge.purpose != purpose:
-                return False
+            if not isinstance(purpose, str) or challenge.purpose != purpose:
+                return None
 
             # Consume challenge to prevent replay
 
@@ -236,36 +303,28 @@ class IdentityAuthenticator:
             # Reject expired challenges
 
             if self._clock() >= challenge.expires_at:
-                return False
+                return None
 
             # Retrieve node credential
 
-            secret = self._node_secrets.get(node_id)
+            secret = self._node_secrets.get(challenge.node_id)
 
             if secret is None:
-                return False
+                return None
 
-            # Registration and heartbeat require
-            # a signed payload digest
-
-            if (
-                purpose in {"register", "heartbeat"}
-                and not payload_digest
+            if purpose in _PAYLOAD_PURPOSES and not payload_digest:
+                return None
+            if purpose in EXECUTION_SIGNING_PURPOSES and (
+                not isinstance(payload_digest, str) or not _HEX_DIGEST.fullmatch(payload_digest)
             ):
-                return False
-
-            # Validate signature format
-
-            if len(signature) != 64:
-                return False
-
-            if not signature.isascii():
-                return False
+                return None
+            if not isinstance(signature, str) or not _HEX_DIGEST.fullmatch(signature):
+                return None
 
             # Calculate expected signature
 
             expected_signature = create_signature(
-                node_id=node_id,
+                node_id=challenge.node_id,
                 nonce=nonce,
                 secret=secret,
                 purpose=purpose,
@@ -274,7 +333,6 @@ class IdentityAuthenticator:
 
             # Constant-time comparison
 
-            return hmac.compare_digest(
-                expected_signature,
-                signature
-            )
+            if hmac.compare_digest(expected_signature, signature):
+                return challenge.node_id
+            return None

@@ -64,6 +64,12 @@ def load_admin_credentials(
     return AdminCredentials(admin_id=admin_id, token=token)
 
 
+def validate_unique_node_secrets(node_secrets: Mapping[str, str]) -> None:
+    """Require a distinct secret for each configured Worker."""
+    if len(set(node_secrets.values())) != len(node_secrets):
+        raise ValueError("Worker secrets must be unique per node")
+
+
 def load_node_secrets(
     env_file: Path = ENV_FILE,
     environ: Mapping[str, str] | None = None
@@ -125,4 +131,5 @@ def load_node_secrets(
                 "Node secret must contain 64 lowercase hex characters"
             )
 
+    validate_unique_node_secrets(node_secrets)
     return node_secrets

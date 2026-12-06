@@ -2,7 +2,7 @@
 import json
 import pytest
 
-from backend.core.config import load_node_secrets
+from backend.core.config import SECRET_CONFIG_KEY, load_node_secrets
 
 from backend.main import create_app
 
@@ -13,6 +13,7 @@ from backend.security.identity import (
 
 
 NODE_ID = "LOCAL-GPU-01"
+OTHER_NODE_ID = "EDGE-GPU-02"
 
 
 def test_missing_config(tmp_path):
@@ -84,6 +85,41 @@ def test_invalid_secret(tmp_path):
                     })
             }
         )
+
+
+@pytest.mark.parametrize("source", ["file", "environment"])
+def test_rejects_shared_effective_node_secret(tmp_path, source):
+    secret = generate_node_secret()
+    repeated = json.dumps({NODE_ID: secret, OTHER_NODE_ID: secret})
+    env_file = tmp_path / ".env"
+    environ = {}
+    if source == "file":
+        env_file.write_text(f"{SECRET_CONFIG_KEY}={repeated}", encoding="utf-8")
+    else:
+        environ[SECRET_CONFIG_KEY] = repeated
+
+    with pytest.raises(ValueError, match=r"^Worker secrets must be unique per node$"):
+        load_node_secrets(env_file=env_file, environ=environ)
+
+
+def test_unique_environment_override_ignores_shared_file_secret(tmp_path):
+    shared_secret = generate_node_secret()
+    repeated = json.dumps({NODE_ID: shared_secret, OTHER_NODE_ID: shared_secret})
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{SECRET_CONFIG_KEY}={repeated}", encoding="utf-8")
+    distinct = {NODE_ID: generate_node_secret(), OTHER_NODE_ID: generate_node_secret()}
+
+    assert load_node_secrets(
+        env_file=env_file,
+        environ={SECRET_CONFIG_KEY: json.dumps(distinct)},
+    ) == distinct
+
+
+def test_controller_rejects_injected_shared_node_secret():
+    secret = generate_node_secret()
+
+    with pytest.raises(ValueError, match=r"^Worker secrets must be unique per node$"):
+        create_app(node_secrets={NODE_ID: secret, OTHER_NODE_ID: secret})
 
 
 def test_controller_authenticator():
