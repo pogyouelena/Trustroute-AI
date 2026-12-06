@@ -2,9 +2,11 @@
 import json
 import os
 import re
+import secrets
 
 from pathlib import Path
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 from dotenv import dotenv_values
 
@@ -15,6 +17,51 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 ENV_FILE = BASE_DIR / ".env"
 
 SECRET_CONFIG_KEY = "TRUSTROUTE_NODE_SECRETS"
+ADMIN_ID_CONFIG_KEY = "TRUSTROUTE_ADMIN_ID"
+ADMIN_TOKEN_CONFIG_KEY = "TRUSTROUTE_ADMIN_TOKEN"
+
+
+@dataclass(frozen=True)
+class AdminCredentials:
+    admin_id: str
+    token: str = field(repr=False)
+
+
+def load_admin_credentials(
+    node_secrets: Mapping[str, str],
+    env_file: Path = ENV_FILE,
+    environ: Mapping[str, str] | None = None,
+) -> AdminCredentials | None:
+    """Load a complete, distinct admin credential pair or disable admin auth."""
+    if environ is None:
+        environ = os.environ
+
+    file_config = dotenv_values(env_file, interpolate=False)
+    admin_id = (
+        environ.get(ADMIN_ID_CONFIG_KEY, file_config.get(ADMIN_ID_CONFIG_KEY)) or ""
+    ).strip()
+    token = environ.get(
+        ADMIN_TOKEN_CONFIG_KEY, file_config.get(ADMIN_TOKEN_CONFIG_KEY),
+    )
+
+    if not admin_id or not token:
+        return None
+
+    # Bearer tokens use the b64token syntax defined in RFC 6750.
+    if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+        return None
+
+    if len(token) < 32:
+        return None
+
+    token_bytes = token.encode("ascii")
+    if any(
+        secrets.compare_digest(token_bytes, node_secret.encode("utf-8"))
+        for node_secret in node_secrets.values()
+    ):
+        return None
+
+    return AdminCredentials(admin_id=admin_id, token=token)
 
 
 def load_node_secrets(

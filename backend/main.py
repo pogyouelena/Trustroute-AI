@@ -11,7 +11,7 @@ from backend.api.routes_runtime import (
 
 from backend.nodes.registry import NodeRegistry
 
-from backend.core.config import load_node_secrets
+from backend.core.config import load_admin_credentials, load_node_secrets
 
 from backend.security.identity import (
     IdentityAuthenticator
@@ -47,6 +47,7 @@ def create_app(
             challenge_ttl=30
         )
     )
+    app.state.admin_credentials = load_admin_credentials(node_secrets)
 
     @app.get("/")
     def root():
