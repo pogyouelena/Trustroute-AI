@@ -172,6 +172,27 @@ class NodeRegistry:
             observation=observation,
         )
 
+    def authorize_execution(
+        self,
+        node_id: str,
+        authorize: Callable[[ComputeNode], None],
+    ) -> None:
+        """Run a bounded internal authorization against a fresh snapshot.
+
+        The callback runs with the node's trust lock held and can commit an
+        in-memory grant. It must avoid I/O and reentry into trust operations.
+        """
+        with self._lock:
+            trust_lock = self._trust_locks.get(node_id)
+            if trust_lock is None:
+                raise NodeNotFound(node_id)
+
+        with trust_lock:
+            node = self.get(node_id)
+            if node is None:
+                raise NodeNotFound(node_id)
+            authorize(node)
+
     def _update_trust(
         self,
         node_id: str,

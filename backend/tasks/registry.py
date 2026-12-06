@@ -28,6 +28,14 @@ class TaskAlreadyExists(ValueError):
         self.task_id = task_id
 
 
+class TaskExecutionOwned(ValueError):
+    """A task's execution dispatcher owns its lifecycle and result metadata."""
+
+    def __init__(self, task_id: str):
+        super().__init__(f"Task is owned by execution: {task_id}")
+        self.task_id = task_id
+
+
 class TaskVersionConflict(ValueError):
     """The expected task version differs from the stored version."""
 
@@ -51,6 +59,7 @@ class TaskRegistry:
     def __init__(self):
         self._tasks: dict[str, TaskRecord] = {}
         self._task_locks: dict[str, Lock] = {}
+        self._execution_owners: dict[str, object] = {}
         self._lock = RLock()
 
     def create_task(self, record: TaskRecord) -> TaskRecord:
@@ -102,6 +111,27 @@ class TaskRegistry:
             prepare=partial(prepare_transition, target_status=target_status),
         )
 
+    def _transition_execution_task(
+        self,
+        task_id: str,
+        expected_version: int,
+        target_status: TaskStatus,
+        *,
+        owner: object,
+        **changes: object,
+    ) -> TaskRecord:
+        """Claim at scheduling and preserve ownership through terminal states."""
+        if owner is None:
+            raise ValueError("An execution owner is required")
+        return self._commit_update(
+            task_id,
+            expected_version,
+            changes,
+            prepare=partial(prepare_transition, target_status=target_status),
+            execution_owner=owner,
+            claim_execution=target_status is TaskStatus.SCHEDULED,
+        )
+
     def _commit_update(
         self,
         task_id: str,
@@ -109,6 +139,8 @@ class TaskRegistry:
         changes: dict[str, object],
         *,
         prepare: Callable[[TaskRecord, dict[str, object], datetime], None] | None = None,
+        execution_owner: object | None = None,
+        claim_execution: bool = False,
     ) -> TaskRecord:
         with self._lock:
             task_lock = self._task_locks.get(task_id)
@@ -120,11 +152,18 @@ class TaskRegistry:
         with task_lock:
             with self._lock:
                 current = self._tasks[task_id]
+                current_owner = self._execution_owners.get(task_id)
 
             if type(expected_version) is not int or expected_version < 0:
                 raise ValueError("expected_version must be a non-negative integer")
             if current.task_version != expected_version:
                 raise TaskVersionConflict(task_id, expected_version, current.task_version)
+
+            if current_owner is not execution_owner:
+                if current_owner is not None:
+                    raise TaskExecutionOwned(task_id)
+                if not claim_execution:
+                    raise ValueError(f"Task has not been claimed for execution: {task_id}")
 
             protected = _PROTECTED_FIELDS.intersection(changes)
             if protected:
@@ -147,5 +186,7 @@ class TaskRegistry:
             snapshot = updated.model_copy(deep=True)
 
             with self._lock:
+                if current_owner is None and execution_owner is not None:
+                    self._execution_owners[task_id] = execution_owner
                 self._tasks[task_id] = updated
             return snapshot

@@ -87,6 +87,21 @@ class TaskService:
     def cancel_task(self, task_id: str, expected_version: int) -> TaskRecord:
         return self.transition_task(task_id, expected_version, TaskStatus.CANCELLED)
 
+    def _transition_execution_task(
+        self,
+        task_id: str,
+        expected_version: int,
+        target_status: TaskStatus,
+        *,
+        owner: object,
+        **changes: object,
+    ) -> TaskRecord:
+        """Apply a dispatcher transition for a task already removed from the queue."""
+        with self._lock:
+            return self._registry._transition_execution_task(
+                task_id, expected_version, target_status, owner=owner, **changes,
+            )
+
     def _queued_record(self, task_id: str) -> TaskRecord | None:
         try:
             record = self._registry.get_task(task_id)

@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from threading import Barrier
+from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
@@ -22,13 +22,14 @@ from backend.services.attempt_registry import (
     ResultConflict,
 )
 from backend.services.execution import ExecutionDenied, ExecutionDispatcher
-from backend.tasks.registry import TaskRegistry, TaskVersionConflict
+from backend.tasks.registry import TaskExecutionOwned, TaskRegistry, TaskVersionConflict
 from backend.tasks.service import TaskService
 from backend.tasks.task_queue import TaskQueue
 
 
 WORKER_ID = "worker-primary"
 ATTEMPT_TTL = timedelta(minutes=5)
+CONCURRENCY_TIMEOUT = 5
 
 
 @dataclass
@@ -47,6 +48,7 @@ class ExecutionHarness:
     scheduler: SchedulerEngine
     dispatcher: ExecutionDispatcher
     clock: Clock
+    registry: TaskRegistry
 
     def register_worker(self, worker_id=WORKER_ID, *, approved=True, online=True, cpu_usage=12):
         node = self.nodes.register(
@@ -108,7 +110,8 @@ class ExecutionHarness:
 @pytest.fixture
 def harness():
     clock = Clock(datetime.now(timezone.utc))
-    tasks = TaskService(TaskRegistry(), TaskQueue())
+    registry = TaskRegistry()
+    tasks = TaskService(registry, TaskQueue())
     nodes = NodeRegistry(clock=lambda: 0.0)
     attempts = AttemptRegistry()
     scheduler = SchedulerEngine()
@@ -116,7 +119,7 @@ def harness():
         tasks, nodes, scheduler, SchedulerScorer(), SchedulerRouter(), attempts, clock,
         attempt_ttl=ATTEMPT_TTL,
     )
-    return ExecutionHarness(tasks, nodes, attempts, scheduler, dispatcher, clock)
+    return ExecutionHarness(tasks, nodes, attempts, scheduler, dispatcher, clock, registry)
 
 
 def response_for(offer, **changes):
@@ -568,3 +571,323 @@ def test_concurrent_expiry_and_result_respect_deadline(harness, due):
         assert current.status is TaskStatus.COMPLETED
         assert attempt.status is AttemptStatus.COMPLETED
         assert harness.attempts.get_receipt(offer.attempt_id) == receipt
+
+
+class ObservedLock:
+    """Signal a confirmed wait on a real lock without relying on scheduling delays."""
+
+    def __init__(self, lock):
+        self.lock = lock
+        self.waiting = Event()
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.waiting.set()
+            assert self.lock.acquire(timeout=CONCURRENCY_TIMEOUT)
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
+def pause_after_task_commit(harness, monkeypatch, status):
+    task_committed = Event()
+    resume_attempt_publication = Event()
+    transition = harness.tasks._transition_execution_task
+
+    def paused_transition(task_id, expected_version, target_status, **changes):
+        updated = transition(task_id, expected_version, target_status, **changes)
+        if target_status is status:
+            task_committed.set()
+            assert resume_attempt_publication.wait(CONCURRENCY_TIMEOUT)
+        return updated
+
+    monkeypatch.setattr(harness.tasks, "_transition_execution_task", paused_transition)
+    return task_committed, resume_attempt_publication
+
+
+def ordered_execution_race(harness, monkeypatch, first_status, first, second):
+    committed, resume = pause_after_task_commit(harness, monkeypatch, first_status)
+    attempt_lock = ObservedLock(harness.attempts._lock)
+    monkeypatch.setattr(harness.attempts, "_lock", attempt_lock)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first_future = workers.submit(first)
+        try:
+            assert committed.wait(CONCURRENCY_TIMEOUT)
+            second_future = workers.submit(second)
+            assert attempt_lock.waiting.wait(CONCURRENCY_TIMEOUT)
+        finally:
+            resume.set()
+    return first_future, second_future
+
+
+def revoke_selected_worker(harness, offer):
+    return harness.nodes.revoke_node(
+        offer.worker_id,
+        expected_version=offer.selected_trust_version,
+        revoked_by="test-admin",
+        reason="revoked during authorization",
+    )
+
+
+def test_revocation_finishes_before_start_enters_trust_gate(harness, monkeypatch):
+    scheduled, offer = harness.scheduled_offer()
+    at_gate = Event()
+    enter_gate = Event()
+    authorize_execution = harness.nodes.authorize_execution
+
+    def paused_authorization(node_id, authorize):
+        at_gate.set()
+        assert enter_gate.wait(CONCURRENCY_TIMEOUT)
+        return authorize_execution(node_id, authorize)
+
+    monkeypatch.setattr(harness.nodes, "authorize_execution", paused_authorization)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        grant = workers.submit(start, harness, offer)
+        try:
+            assert at_gate.wait(CONCURRENCY_TIMEOUT)
+            revocation = workers.submit(revoke_selected_worker, harness, offer)
+            assert revocation.result(timeout=CONCURRENCY_TIMEOUT).trust.status is TrustStatus.REVOKED
+        finally:
+            enter_gate.set()
+        with pytest.raises(ExecutionDenied, match="trust_status_not_trusted"):
+            grant.result(timeout=CONCURRENCY_TIMEOUT)
+
+    snapshot = harness.dispatcher.get_execution_snapshot(scheduled.task_id)
+    assert snapshot.task == scheduled
+    assert snapshot.attempt.status is AttemptStatus.OFFERED
+    assert snapshot.receipt is None
+
+
+def test_grant_publication_precedes_contending_revocation(harness, monkeypatch):
+    scheduled, offer = harness.scheduled_offer()
+    task_committed, resume = pause_after_task_commit(harness, monkeypatch, TaskStatus.RUNNING)
+    node_lock = ObservedLock(harness.nodes._trust_locks[offer.worker_id])
+    monkeypatch.setitem(harness.nodes._trust_locks, offer.worker_id, node_lock)
+    attempt_published = Event()
+    start_attempt = harness.attempts.start_attempt
+    revoke = harness.nodes._trust_manager.revoke
+
+    def observe_attempt_publication(*args, **kwargs):
+        attempt = start_attempt(*args, **kwargs)
+        assert attempt.status is AttemptStatus.RUNNING
+        attempt_published.set()
+        return attempt
+
+    def revoke_after_publication(*args, **kwargs):
+        assert attempt_published.is_set()
+        return revoke(*args, **kwargs)
+
+    monkeypatch.setattr(harness.attempts, "start_attempt", observe_attempt_publication)
+    monkeypatch.setattr(harness.nodes._trust_manager, "revoke", revoke_after_publication)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        granting = workers.submit(start, harness, offer)
+        try:
+            assert task_committed.wait(CONCURRENCY_TIMEOUT)
+            revoking = workers.submit(revoke_selected_worker, harness, offer)
+            assert node_lock.waiting.wait(CONCURRENCY_TIMEOUT)
+            assert harness.nodes.get(offer.worker_id).trust.status is TrustStatus.TRUSTED
+        finally:
+            resume.set()
+        grant = granting.result(timeout=CONCURRENCY_TIMEOUT)
+        revoked = revoking.result(timeout=CONCURRENCY_TIMEOUT)
+
+    assert grant.request.payload == {"items": ["sample"]}
+    assert revoked.trust.status is TrustStatus.REVOKED
+    snapshot = harness.dispatcher.get_execution_snapshot(scheduled.task_id)
+    assert snapshot.task.status is TaskStatus.RUNNING
+    assert snapshot.attempt.status is AttemptStatus.RUNNING
+    assert snapshot.task.task_version == scheduled.task_version + 1
+
+
+@pytest.mark.parametrize("first_status", [TaskStatus.RUNNING, TaskStatus.CANCELLED])
+def test_start_and_cancellation_preserve_each_winner_order(harness, monkeypatch, first_status):
+    scheduled, offer = harness.scheduled_offer()
+
+    def grant():
+        return start(harness, offer)
+
+    def cancel():
+        return harness.dispatcher.cancel(scheduled.task_id, scheduled.task_version)
+
+    if first_status is TaskStatus.RUNNING:
+        first, second = ordered_execution_race(harness, monkeypatch, first_status, grant, cancel)
+        assert first.result(timeout=CONCURRENCY_TIMEOUT).request.payload == {"items": ["sample"]}
+        with pytest.raises(TaskVersionConflict):
+            second.result(timeout=CONCURRENCY_TIMEOUT)
+        expected_attempt = AttemptStatus.RUNNING
+    else:
+        first, second = ordered_execution_race(harness, monkeypatch, first_status, cancel, grant)
+        assert first.result(timeout=CONCURRENCY_TIMEOUT).status is TaskStatus.CANCELLED
+        with pytest.raises(ExecutionDenied, match="attempt_not_offered"):
+            second.result(timeout=CONCURRENCY_TIMEOUT)
+        expected_attempt = AttemptStatus.CANCELLED
+
+    snapshot = harness.dispatcher.get_execution_snapshot(scheduled.task_id)
+    assert snapshot.task.status is first_status
+    assert snapshot.task.task_version == scheduled.task_version + 1
+    assert snapshot.attempt.status is expected_attempt
+    assert snapshot.receipt is None
+
+
+@pytest.mark.parametrize("first_status", [TaskStatus.COMPLETED, TaskStatus.CANCELLED])
+def test_result_and_cancellation_preserve_one_terminal_outcome(harness, monkeypatch, first_status):
+    running, offer = harness.started()
+    response = response_for(offer)
+
+    def submit():
+        return harness.dispatcher.submit_result(offer.worker_id, response)
+
+    def cancel():
+        return harness.dispatcher.cancel(running.task_id, running.task_version)
+
+    if first_status is TaskStatus.COMPLETED:
+        first, second = ordered_execution_race(harness, monkeypatch, first_status, submit, cancel)
+        receipt = first.result(timeout=CONCURRENCY_TIMEOUT)
+        assert isinstance(receipt, ResultReceipt)
+        with pytest.raises(TaskVersionConflict):
+            second.result(timeout=CONCURRENCY_TIMEOUT)
+        expected_attempt = AttemptStatus.COMPLETED
+    else:
+        first, second = ordered_execution_race(harness, monkeypatch, first_status, cancel, submit)
+        assert first.result(timeout=CONCURRENCY_TIMEOUT).status is TaskStatus.CANCELLED
+        with pytest.raises(ExecutionDenied, match="attempt_not_running"):
+            second.result(timeout=CONCURRENCY_TIMEOUT)
+        receipt = None
+        expected_attempt = AttemptStatus.CANCELLED
+
+    snapshot = harness.dispatcher.get_execution_snapshot(running.task_id)
+    assert snapshot.task.status is first_status
+    assert snapshot.task.task_version == running.task_version + 1
+    assert snapshot.attempt.status is expected_attempt
+    assert snapshot.receipt == receipt
+
+
+def test_paired_snapshot_waits_between_task_and_attempt_publication(harness, monkeypatch):
+    scheduled, offer = harness.scheduled_offer()
+    offered_attempt = harness.attempts.get_attempt(offer.attempt_id)
+    committed, resume = pause_after_task_commit(harness, monkeypatch, TaskStatus.RUNNING)
+    attempt_lock = ObservedLock(harness.attempts._lock)
+    monkeypatch.setattr(harness.attempts, "_lock", attempt_lock)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        grant = workers.submit(start, harness, offer)
+        try:
+            assert committed.wait(CONCURRENCY_TIMEOUT)
+            direct_task = harness.registry.get_task(scheduled.task_id)
+            assert direct_task.status is TaskStatus.RUNNING
+            assert offered_attempt.status is AttemptStatus.OFFERED
+            with pytest.raises(TaskExecutionOwned):
+                harness.tasks.cancel_task(scheduled.task_id, direct_task.task_version)
+            paired = workers.submit(harness.dispatcher.get_execution_snapshot, scheduled.task_id)
+            assert attempt_lock.waiting.wait(CONCURRENCY_TIMEOUT)
+        finally:
+            resume.set()
+        assert grant.result(timeout=CONCURRENCY_TIMEOUT).offer == offer
+        snapshot = paired.result(timeout=CONCURRENCY_TIMEOUT)
+
+    assert snapshot.task == direct_task
+    assert snapshot.attempt.status is AttemptStatus.RUNNING
+    assert snapshot.receipt is None
+
+
+def test_paired_result_snapshot_is_detached(harness):
+    running, offer = harness.started()
+    response = response_for(offer, output={"labels": [1]})
+    receipt = harness.dispatcher.submit_result(offer.worker_id, response)
+    snapshot = harness.dispatcher.get_execution_snapshot(running.task_id)
+
+    assert snapshot.task.status is TaskStatus.COMPLETED
+    assert snapshot.attempt.status is AttemptStatus.COMPLETED
+    assert snapshot.attempt.attempt_id == snapshot.receipt.attempt_id == offer.attempt_id
+    assert snapshot.receipt == receipt
+    assert snapshot.receipt.task_version == snapshot.task.task_version
+    snapshot.task.request.payload["items"].append("modified")
+    snapshot.task.result.output["labels"].append(2)
+
+    fresh = harness.dispatcher.get_execution_snapshot(running.task_id)
+    assert fresh.task.request.payload == {"items": ["sample"]}
+    assert fresh.task.result.output == {"labels": [1]}
+    assert fresh.attempt is not snapshot.attempt
+    assert fresh.receipt is not snapshot.receipt
+
+
+def test_direct_writers_cannot_change_execution_owned_fields(harness):
+    scheduled, offer = harness.scheduled_offer()
+    with pytest.raises(TaskExecutionOwned):
+        harness.tasks.cancel_task(scheduled.task_id, scheduled.task_version)
+    with pytest.raises(TaskExecutionOwned):
+        harness.registry.transition_task(scheduled.task_id, scheduled.task_version, TaskStatus.RUNNING)
+    with pytest.raises(TaskExecutionOwned):
+        harness.registry.update_task(
+            scheduled.task_id, scheduled.task_version, selected_node_id="other-worker",
+        )
+
+    unchanged = harness.dispatcher.get_execution_snapshot(scheduled.task_id)
+    assert unchanged.task == scheduled
+    assert unchanged.attempt.status is AttemptStatus.OFFERED
+    start(harness, offer)
+    receipt = harness.dispatcher.submit_result(offer.worker_id, response_for(offer))
+
+    with pytest.raises(TaskExecutionOwned):
+        harness.registry.update_task(scheduled.task_id, receipt.task_version, result=None)
+    assert harness.dispatcher.get_execution_snapshot(scheduled.task_id).receipt == receipt
+
+
+def test_task_without_attempt_allows_ordinary_cancellation(harness):
+    queued = harness.enqueue()
+    cancelled = harness.tasks.cancel_task(queued.task_id, queued.task_version)
+    snapshot = harness.dispatcher.get_execution_snapshot(queued.task_id)
+
+    assert snapshot.task == cancelled
+    assert snapshot.task.status is TaskStatus.CANCELLED
+    assert snapshot.attempt is None
+    assert snapshot.receipt is None
+
+
+@pytest.mark.parametrize("trust_expires_first", [True, False], ids=["trust", "attempt"])
+def test_start_checks_deadlines_after_waiting_for_trust_lock(harness, monkeypatch, trust_expires_first):
+    node = harness.register_worker()
+    if trust_expires_first:
+        harness.clock.now = node.trust.expires_at - timedelta(seconds=1)
+    queued = harness.enqueue()
+    scheduled = harness.dispatcher.schedule_next()
+    assert scheduled.status is TaskStatus.SCHEDULED
+    offer = harness.dispatcher.get_offer(queued.task_id)
+    assert offer is not None
+
+    node_lock = ObservedLock(harness.nodes._trust_locks[offer.worker_id])
+    monkeypatch.setitem(harness.nodes._trust_locks, offer.worker_id, node_lock)
+    holding_trust = Event()
+    release_trust = Event()
+
+    def hold_trust(_):
+        holding_trust.set()
+        assert release_trust.wait(CONCURRENCY_TIMEOUT)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        holder = workers.submit(harness.nodes.authorize_execution, offer.worker_id, hold_trust)
+        try:
+            assert holding_trust.wait(CONCURRENCY_TIMEOUT)
+            granting = workers.submit(start, harness, offer)
+            assert node_lock.waiting.wait(CONCURRENCY_TIMEOUT)
+            harness.clock.now = node.trust.expires_at if trust_expires_first else offer.expires_at
+        finally:
+            release_trust.set()
+
+        holder.result(timeout=CONCURRENCY_TIMEOUT)
+        expected_error = ExecutionDenied if trust_expires_first else AttemptExpired
+        with pytest.raises(expected_error) as denied:
+            granting.result(timeout=CONCURRENCY_TIMEOUT)
+
+    snapshot = harness.dispatcher.get_execution_snapshot(queued.task_id)
+    assert harness.nodes.get(offer.worker_id).trust.version == offer.selected_trust_version
+    assert snapshot.receipt is None
+    if trust_expires_first:
+        assert denied.value.reason_code == "trust_expired"
+        assert snapshot.task == scheduled
+        assert snapshot.attempt.status is AttemptStatus.OFFERED
+    else:
+        assert snapshot.task.status is TaskStatus.FAILED
+        assert snapshot.task.error_code == "execution_timeout"
+        assert snapshot.attempt.status is AttemptStatus.EXPIRED

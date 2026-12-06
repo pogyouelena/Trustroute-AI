@@ -1,9 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Barrier, Event
+from threading import Barrier, Event, Lock
 
 import pytest
 
+import backend.nodes.registry as node_registry_module
 from backend.models.identity import NodeIdentity, NodeType
 from backend.models.runtime_state import ResourceSnapshot, RuntimeStatus
 from backend.models.trust_state import DataClassification, TrustStatus
@@ -300,3 +301,106 @@ def test_runtime_update_during_approval_is_preserved(registry, approval, monkeyp
     assert approved.trust.version == 1
     assert approved.runtime == runtime_updated.runtime
     assert registry.get(NODE_ID) == approved
+
+
+@pytest.fixture
+def registry_with_observed_trust_locks(monkeypatch):
+    waiting_for_trust = Event()
+
+    class ObservedTrustLock:
+        def __init__(self):
+            self._lock = Lock()
+
+        def __enter__(self):
+            if not self._lock.acquire(blocking=False):
+                waiting_for_trust.set()
+                assert self._lock.acquire(timeout=THREAD_TIMEOUT * 2), "Trust lock timed out"
+
+        def __exit__(self, *exc):
+            self._lock.release()
+
+    monkeypatch.setattr(node_registry_module, "Lock", ObservedTrustLock)
+    observed = NodeRegistry(clock=lambda: 0)
+    register_worker(observed, NODE_ID)
+    register_worker(observed, OTHER_NODE_ID)
+    return observed, waiting_for_trust
+
+
+def test_waiting_authorization_reads_completed_revocation_without_blocking_other_node(
+    registry_with_observed_trust_locks, approval, monkeypatch,
+):
+    registry, waiting_for_trust = registry_with_observed_trust_locks
+    registry.approve_node(NODE_ID, **approval)
+    revocation_entered = Event()
+    finish_revocation = Event()
+    original_revoke = TrustManager.revoke
+    observed_snapshots = []
+
+    def pause_revocation(self, *args, **kwargs):
+        revocation_entered.set()
+        assert finish_revocation.wait(timeout=THREAD_TIMEOUT * 2)
+        return original_revoke(self, *args, **kwargs)
+
+    monkeypatch.setattr(TrustManager, "revoke", pause_revocation)
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        revocation = workers.submit(
+            registry.revoke_node, NODE_ID, expected_version=1,
+            revoked_by="admin-two", reason="Access withdrawn",
+        )
+        try:
+            assert revocation_entered.wait(timeout=THREAD_TIMEOUT)
+            authorization = workers.submit(
+                registry.authorize_execution, NODE_ID, observed_snapshots.append,
+            )
+            assert waiting_for_trust.wait(timeout=THREAD_TIMEOUT)
+            other_node_update = workers.submit(registry.approve_node, OTHER_NODE_ID, **approval)
+            assert other_node_update.result(timeout=THREAD_TIMEOUT).trust.status is TrustStatus.TRUSTED
+        finally:
+            finish_revocation.set()
+
+        revoked = revocation.result(timeout=THREAD_TIMEOUT)
+        authorization.result(timeout=THREAD_TIMEOUT)
+
+    assert revoked.trust.status is TrustStatus.REVOKED
+    assert revoked.trust.version == 2
+    assert observed_snapshots == [revoked]
+
+
+def test_authorization_callback_is_detached_and_an_exception_releases_trust_lock(
+    registry_with_observed_trust_locks, approval,
+):
+    registry, _ = registry_with_observed_trust_locks
+    approved = registry.approve_node(NODE_ID, **approval)
+    callback_entered = Event()
+    finish_callback = Event()
+
+    def reject_authorization(node):
+        node.trust.allowed_data_classes.clear()
+        callback_entered.set()
+        assert finish_callback.wait(timeout=THREAD_TIMEOUT * 2)
+        raise ValueError("Grant denied")
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        authorization = workers.submit(registry.authorize_execution, NODE_ID, reject_authorization)
+        try:
+            assert callback_entered.wait(timeout=THREAD_TIMEOUT)
+            other_node_update = workers.submit(registry.approve_node, OTHER_NODE_ID, **approval)
+            assert other_node_update.result(timeout=THREAD_TIMEOUT).trust.status is TrustStatus.TRUSTED
+        finally:
+            finish_callback.set()
+
+        with pytest.raises(ValueError, match="Grant denied"):
+            authorization.result(timeout=THREAD_TIMEOUT)
+
+    assert registry.get(NODE_ID) == approved
+    revoked = registry.revoke_node(
+        NODE_ID, expected_version=1, revoked_by="admin-two", reason="Access withdrawn",
+    )
+    assert revoked.trust.status is TrustStatus.REVOKED
+
+
+def test_authorize_execution_on_missing_node_does_not_invoke_callback(registry):
+    with pytest.raises(NodeNotFound) as error:
+        registry.authorize_execution("missing-worker", lambda _: pytest.fail("Unexpected authorization"))
+
+    assert error.value.node_id == "missing-worker"

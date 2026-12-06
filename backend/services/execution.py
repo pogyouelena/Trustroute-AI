@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from uuid import UUID
@@ -14,10 +15,11 @@ from backend.models.execution import (
     ExecutionResponse,
     ResultReceipt,
 )
+from backend.models.node import ComputeNode
 from backend.models.result import TaskResult
 from backend.models.task import TaskStatus
 from backend.models.task_record import TaskRecord
-from backend.nodes.registry import NodeRegistry
+from backend.nodes.registry import NodeNotFound, NodeRegistry
 from backend.scheduler.engine import SchedulerEngine
 from backend.scheduler.router import SchedulerRouter
 from backend.scheduler.runtime_filter import evaluate_runtime_eligibility
@@ -44,13 +46,21 @@ class ExecutionDenied(ExecutionAttemptError):
         self.reason_code = reason_code
 
 
+@dataclass(frozen=True)
+class ExecutionSnapshot:
+    """Detached task, attempt, and receipt from one coordinated read."""
+
+    task: TaskRecord
+    attempt: ExecutionAttempt | None
+    receipt: ResultReceipt | None
+
+
 class ExecutionDispatcher:
     """Coordinate execution operations through a shared AttemptRegistry lock.
 
-    TaskService still owns task CAS updates and takes its own locks under that
-    guard. NodeRegistry reads return snapshots and release their locks before
-    task CAS. Trust writes and direct TaskService callers do not take the guard.
-    Scoring and any eventual execution run outside the coordination lock.
+    TaskService owns task CAS updates under that guard. Start also holds the
+    selected node's trust lock through both publications. Scoring and execution
+    run outside the coordination lock.
     """
 
     def __init__(
@@ -106,7 +116,7 @@ class ExecutionDispatcher:
 
                 def schedule() -> None:
                     nonlocal task
-                    task = self._tasks.transition_task(
+                    task = self._transition_execution_task(
                         task.task_id, task.task_version, TaskStatus.SCHEDULED,
                         selected_node_id=attempt.worker_id,
                         selected_trust_version=attempt.selected_trust_version,
@@ -128,6 +138,16 @@ class ExecutionDispatcher:
                         if self._tasks.get_task(task.task_id).status is TaskStatus.FILTERING:
                             raise
             raise
+
+    def get_execution_snapshot(self, task_id: str) -> ExecutionSnapshot:
+        """Read one task and its latest execution records under the writer guard."""
+        with self._attempts.coordination():
+            task = self._tasks.get_task(task_id)
+            attempt = self._attempts.get_for_task(task_id)
+            receipt = (
+                self._attempts.get_receipt(attempt.attempt_id) if attempt is not None else None
+            )
+            return ExecutionSnapshot(task, attempt, receipt)
 
     def get_offer(self, task_id: str) -> ExecutionOffer | None:
         """Return the binding for a scheduled, unexpired attempt without task input."""
@@ -158,25 +178,33 @@ class ExecutionDispatcher:
                 raise ExecutionDenied("selection_mismatch")
 
             request = ExecutionRequest(offer=ExecutionOffer.from_attempt(attempt), request=task.request)
-            node = self._nodes.get(worker_id)
-            now = self._now()
-            self._require_unexpired(attempt, task, now)
-            if node is None:
-                raise ExecutionDenied("node_not_found")
-            trust = evaluate_trust_eligibility(node, task.request, now=now)
-            if not trust.eligible:
-                raise ExecutionDenied(trust.reason_code)
-            if trust.trust_version != attempt.selected_trust_version:
-                raise ExecutionDenied("trust_version_changed")
-            runtime = evaluate_runtime_eligibility(node, task.request)
-            if not runtime.eligible:
-                raise ExecutionDenied(runtime.reason_code)
+            try:
+                self._nodes.authorize_execution(
+                    worker_id, partial(self._authorize_start, task, attempt),
+                )
+            except NodeNotFound:
+                self._require_unexpired(attempt, task, self._now())
+                raise ExecutionDenied("node_not_found") from None
+        return request
 
-            self._attempts.start_attempt(
-                attempt_id, now,
-                commit=partial(self._tasks.transition_task, task_id, task.task_version, TaskStatus.RUNNING),
-            )
-            return request
+    def _authorize_start(self, task: TaskRecord, attempt: ExecutionAttempt, node: ComputeNode) -> None:
+        runtime = evaluate_runtime_eligibility(node, task.request)
+        now = self._now()
+        self._require_unexpired(attempt, task, now)
+        trust = evaluate_trust_eligibility(node, task.request, now=now)
+        if not trust.eligible:
+            raise ExecutionDenied(trust.reason_code)
+        if trust.trust_version != attempt.selected_trust_version:
+            raise ExecutionDenied("trust_version_changed")
+        if not runtime.eligible:
+            raise ExecutionDenied(runtime.reason_code)
+
+        self._attempts.start_attempt(
+            attempt.attempt_id, now,
+            commit=partial(
+                self._transition_execution_task, task.task_id, task.task_version, TaskStatus.RUNNING,
+            ),
+        )
 
     def submit_result(self, worker_id: str, response: ExecutionResponse) -> ResultReceipt:
         """Accept a validated result from an already identified internal caller."""
@@ -228,7 +256,7 @@ class ExecutionDispatcher:
             return self._attempts.finalize_result(
                 receipt,
                 commit=partial(
-                    self._tasks.transition_task, task.task_id, task.task_version, target,
+                    self._transition_execution_task, task.task_id, task.task_version, target,
                     result=result, error_code=result.error_code,
                 ),
             )
@@ -237,14 +265,16 @@ class ExecutionDispatcher:
         """Cancel through TaskService and close any corresponding active attempt."""
         with self._attempts.coordination():
             attempt = self._attempts.get_for_task(task_id)
-            if attempt is None or attempt.status not in _ACTIVE_ATTEMPTS:
+            if attempt is None:
                 return self._tasks.cancel_task(task_id, expected_version)
+            if attempt.status not in _ACTIVE_ATTEMPTS:
+                return self._transition_execution_task(task_id, expected_version, TaskStatus.CANCELLED)
 
             cancelled: TaskRecord
 
             def cancel_task() -> None:
                 nonlocal cancelled
-                cancelled = self._tasks.cancel_task(task_id, expected_version)
+                cancelled = self._transition_execution_task(task_id, expected_version, TaskStatus.CANCELLED)
 
             self._attempts.close_attempt(
                 attempt.attempt_id, AttemptStatus.CANCELLED, self._now(), commit=cancel_task,
@@ -273,13 +303,20 @@ class ExecutionDispatcher:
                 task.status in {TaskStatus.SCHEDULED, TaskStatus.RUNNING}
                 and self._selection_matches(task, attempt)
             ):
-                self._tasks.transition_task(
+                self._transition_execution_task(
                     task.task_id, task.task_version, TaskStatus.FAILED,
                     error_code="execution_timeout",
                 )
 
         return self._attempts.close_attempt(
             attempt.attempt_id, AttemptStatus.EXPIRED, now, commit=fail_task,
+        )
+
+    def _transition_execution_task(
+        self, task_id: str, expected_version: int, target_status: TaskStatus, **changes: object,
+    ) -> TaskRecord:
+        return self._tasks._transition_execution_task(
+            task_id, expected_version, target_status, owner=self._attempts, **changes,
         )
 
     @staticmethod
