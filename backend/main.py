@@ -1,5 +1,8 @@
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
 from pydantic import TypeAdapter, ValidationError
@@ -16,6 +19,14 @@ from backend.api.routes_trust import router as trust_router
 from backend.audit.audit_logger import AuditLogger, AuditWriteError, JSONLAuditLogger
 from backend.audit.audit_models import AuditActorID
 from backend.nodes.registry import NodeRegistry
+from backend.scheduler.engine import SchedulerEngine
+from backend.scheduler.router import SchedulerRouter
+from backend.scheduler.scorer import SchedulerScorer
+from backend.services.attempt_registry import AttemptRegistry
+from backend.services.execution import ExecutionDispatcher
+from backend.tasks.registry import TaskRegistry
+from backend.tasks.service import TaskService
+from backend.tasks.task_queue import TaskQueue
 
 from backend.core.config import load_admin_credentials, load_node_secrets
 
@@ -25,6 +36,29 @@ from backend.security.identity import (
 
 
 _audit_actor_id = TypeAdapter(AuditActorID)
+
+
+@asynccontextmanager
+async def _execution_lifespan(app: FastAPI) -> AsyncIterator[None]:
+    node_registry = app.state.node_registry
+    task_service = TaskService(TaskRegistry(), TaskQueue())
+    dispatcher = ExecutionDispatcher(
+        task_service=task_service,
+        node_registry=node_registry,
+        scheduler_engine=SchedulerEngine(),
+        scheduler_scorer=SchedulerScorer(),
+        scheduler_router=SchedulerRouter(),
+        attempt_registry=AttemptRegistry(),
+        clock=lambda: datetime.now(timezone.utc),
+    )
+
+    app.state.task_service = task_service
+    app.state.execution_dispatcher = dispatcher
+    try:
+        yield
+    finally:
+        del app.state.execution_dispatcher
+        del app.state.task_service
 
 
 def create_app(
@@ -39,7 +73,8 @@ def create_app(
             "Security-Aware Distributed "
             "AI Compute Orchestration Platform"
         ),
-        version="0.3.0"
+        version="0.3.0",
+        lifespan=_execution_lifespan,
     )
 
     # Node registry
