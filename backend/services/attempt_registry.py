@@ -1,0 +1,203 @@
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from threading import RLock
+from uuid import UUID, uuid4
+
+from backend.models.execution import AttemptStatus, ExecutionAttempt, ResultReceipt
+
+
+_ACTIVE_STATUSES = frozenset({AttemptStatus.OFFERED, AttemptStatus.RUNNING})
+
+
+class ExecutionAttemptError(ValueError):
+    """An execution attempt operation could not be applied."""
+
+
+class AttemptNotFound(ExecutionAttemptError):
+    """The attempt ID is unknown to this registry."""
+
+
+class AttemptConflict(ExecutionAttemptError):
+    """An attempt already exists or its current state disallows the operation."""
+
+
+class AttemptExpired(ExecutionAttemptError):
+    """The attempt deadline has passed."""
+
+
+class ResultConflict(ExecutionAttemptError):
+    """A different result has already been accepted for this attempt."""
+
+
+class AttemptRegistry:
+    """In-memory attempt and receipt storage scoped to one Controller epoch.
+
+    Commit callbacks are synchronous in-memory task transitions. The registry
+    validates the proposed records first and publishes them only if the callback
+    succeeds. Callbacks must not reenter the registry or perform external work.
+    """
+
+    def __init__(self, *, controller_epoch: UUID | None = None):
+        self._controller_epoch = controller_epoch if controller_epoch is not None else uuid4()
+        self._lock = RLock()
+        self._attempts: dict[UUID, ExecutionAttempt] = {}
+        self._latest_by_task: dict[str, UUID] = {}
+        self._receipts: dict[UUID, ResultReceipt] = {}
+
+    @property
+    def controller_epoch(self) -> UUID:
+        return self._controller_epoch
+
+    @contextmanager
+    def coordination(self) -> Iterator[None]:
+        """Serialize dispatcher operations using this registry's lock."""
+        with self._lock:
+            yield
+
+    def get_attempt(self, attempt_id: UUID) -> ExecutionAttempt:
+        with self._lock:
+            return self._get_attempt(attempt_id).model_copy(deep=True)
+
+    def get_for_task(self, task_id: str) -> ExecutionAttempt | None:
+        """Return the task's latest attempt, including terminal attempts."""
+        with self._lock:
+            attempt_id = self._latest_by_task.get(task_id)
+            if attempt_id is None:
+                return None
+            return self._attempts[attempt_id].model_copy(deep=True)
+
+    def get_receipt(self, attempt_id: UUID) -> ResultReceipt | None:
+        with self._lock:
+            receipt = self._receipts.get(attempt_id)
+            return receipt.model_copy(deep=True) if receipt is not None else None
+
+    def create_attempt(
+        self,
+        attempt: ExecutionAttempt,
+        *,
+        commit: Callable[[], object] | None = None,
+    ) -> ExecutionAttempt:
+        candidate = attempt.with_updates()
+        with self._lock:
+            if candidate.controller_epoch != self._controller_epoch:
+                raise AttemptConflict("Attempt belongs to a different Controller epoch")
+            if candidate.status != AttemptStatus.OFFERED:
+                raise AttemptConflict("A new attempt must be offered")
+            if candidate.attempt_id in self._attempts:
+                raise AttemptConflict("Attempt ID is already registered")
+            current_id = self._latest_by_task.get(candidate.task_id)
+            if current_id is not None and self._attempts[current_id].status in _ACTIVE_STATUSES:
+                raise AttemptConflict("Task already has an active attempt")
+            snapshot = self._publish_attempt(candidate, commit)
+            self._latest_by_task[candidate.task_id] = candidate.attempt_id
+            return snapshot
+
+    def start_attempt(
+        self,
+        attempt_id: UUID,
+        now: datetime,
+        *,
+        commit: Callable[[], object] | None = None,
+    ) -> ExecutionAttempt:
+        _require_aware(now)
+        with self._lock:
+            attempt = self._get_attempt(attempt_id)
+            if attempt.status != AttemptStatus.OFFERED:
+                raise AttemptConflict("Attempt cannot be started from its current status")
+            if now >= attempt.expires_at:
+                raise AttemptExpired("Attempt deadline has passed")
+            candidate = attempt.with_updates(status=AttemptStatus.RUNNING, started_at=now)
+            return self._publish_attempt(candidate, commit)
+
+    def finalize_result(
+        self,
+        receipt: ResultReceipt,
+        *,
+        commit: Callable[[], object] | None = None,
+    ) -> ResultReceipt:
+        candidate_receipt = ResultReceipt.model_validate(receipt.model_dump(mode="python"))
+        with self._lock:
+            attempt = self._get_attempt(candidate_receipt.attempt_id)
+            if (
+                candidate_receipt.task_id != attempt.task_id
+                or candidate_receipt.worker_id != attempt.worker_id
+                or candidate_receipt.controller_epoch != attempt.controller_epoch
+            ):
+                raise AttemptConflict("Receipt does not match the execution attempt")
+
+            accepted = self._receipts.get(attempt.attempt_id)
+            if accepted is not None:
+                if (
+                    accepted.result_digest != candidate_receipt.result_digest
+                    or accepted.status != candidate_receipt.status
+                ):
+                    raise ResultConflict("Attempt already has a different result")
+                return accepted.model_copy(deep=True)
+
+            if attempt.status != AttemptStatus.RUNNING:
+                raise AttemptConflict("Attempt is not running")
+            if candidate_receipt.accepted_at >= attempt.expires_at:
+                raise AttemptExpired("Attempt deadline has passed")
+
+            candidate_attempt = attempt.with_updates(
+                status=AttemptStatus(candidate_receipt.status.value),
+                finished_at=candidate_receipt.accepted_at,
+                result_digest=candidate_receipt.result_digest,
+            )
+            snapshot = candidate_receipt.model_copy(deep=True)
+            self._publish_attempt(candidate_attempt, commit)
+            self._receipts[attempt.attempt_id] = candidate_receipt
+            return snapshot
+
+    def close_attempt(
+        self,
+        attempt_id: UUID,
+        target_status: AttemptStatus,
+        now: datetime,
+        *,
+        commit: Callable[[], object] | None = None,
+    ) -> ExecutionAttempt:
+        _require_aware(now)
+        with self._lock:
+            attempt = self._get_attempt(attempt_id)
+            if target_status not in (AttemptStatus.CANCELLED, AttemptStatus.EXPIRED):
+                raise AttemptConflict("An attempt can only be closed by cancellation or expiration")
+            if attempt.status not in _ACTIVE_STATUSES:
+                raise AttemptConflict("Attempt is already terminal")
+            if target_status == AttemptStatus.EXPIRED and now < attempt.expires_at:
+                raise AttemptConflict("Attempt deadline has not passed")
+            candidate = attempt.with_updates(status=target_status, finished_at=now)
+            return self._publish_attempt(candidate, commit)
+
+    def list_expired(self, now: datetime) -> list[ExecutionAttempt]:
+        """Return active attempts due for explicit expiration."""
+        _require_aware(now)
+        with self._lock:
+            return [
+                attempt.model_copy(deep=True)
+                for attempt in self._attempts.values()
+                if attempt.status in _ACTIVE_STATUSES and now >= attempt.expires_at
+            ]
+
+    def _get_attempt(self, attempt_id: UUID) -> ExecutionAttempt:
+        attempt = self._attempts.get(attempt_id)
+        if attempt is None:
+            raise AttemptNotFound("Unknown execution attempt")
+        return attempt
+
+    def _publish_attempt(
+        self,
+        attempt: ExecutionAttempt,
+        commit: Callable[[], object] | None,
+    ) -> ExecutionAttempt:
+        snapshot = attempt.model_copy(deep=True)
+        if commit is not None:
+            commit()
+        self._attempts[attempt.attempt_id] = attempt
+        return snapshot
+
+
+def _require_aware(value: datetime) -> None:
+    if value.utcoffset() is None:
+        raise ValueError("Attempt operation timestamp must be timezone-aware")
