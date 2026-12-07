@@ -46,3 +46,37 @@ HTTP `200` means the Controller accepted the result. The `ResultReceipt` contain
 An identical accepted result retried with a fresh valid proof returns its original receipt, even after the attempt deadline. A conflicting result returns `409` and preserves the first result. A Worker may submit a result from an active grant after its node goes offline or its trust is revoked. Revocation still blocks new grants.
 
 Receipts and accepted results are held in the Controller process and are lost on restart. Use HTTPS for remote Workers. HMAC authenticates the sender and signed content, and the receipt digest identifies the accepted result. Neither provides independent evidence that the Worker performed the computation correctly.
+
+## Worker execution client
+
+`worker/execution_client.py` provides the standalone, heartbeat-independent execution client. It reaches the Controller only through a transport with a `request()` method and reuses the existing canonical JSON digest and `create_signature()` helpers; it never imports Controller registries. Every execution operation obtains its own fresh one-time challenge. The signed body includes every field except the top-level `signature`, including nested fields that happen to be named `signature`.
+
+```python
+from backend.models.execution import ExecutionResponse
+from worker.config import load_worker_config
+from worker.execution_client import WorkerExecutionClient
+
+client = WorkerExecutionClient.from_worker_config(load_worker_config())
+
+offer = client.poll()                    # validated PollOffer, or None for HTTP 204
+if offer is not None:
+    grant = client.start(offer)          # fully validated ExecutionRequest
+    result = ExecutionResponse(
+        task_id=grant.request.task_id,
+        attempt_id=grant.offer.attempt_id,
+        controller_epoch=grant.offer.controller_epoch,
+        success=True,
+        output={"labels": ["positive"]},
+        latency_ms=12.5,
+    )
+    receipt = client.submit_result_with_retry(result)
+```
+
+- `request_challenge(purpose)` requests and validates one nonce for `worker_poll`, `worker_start`, or `worker_result`. Holding a nonce is not an execution grant.
+- `poll()` is read-only, returns a strict `PollOffer`, and returns `None` for HTTP `204`. It never calls Start.
+- `start(offer)` validates the complete grant (task, attempt, epoch, Worker, expiry, and the `ExecutionRequest` payload) before returning it. Start is never retried. If the request was sent but the response was lost, timed out, or could not be fully validated, the client raises `StartOutcomeUnknown`: the Controller may have committed a grant, so callers must not resend Start or execute a payload that was not completely received and verified.
+- `submit_result(result)` freezes an independent snapshot, validates it against the wire limits, submits once with a fresh challenge, and validates the receipt. `submit_result_with_retry(result, max_attempts=3)` (maximum 5) only retries idempotent cases such as `ResultOutcomeUnknown`, rate limiting, and service unavailability. Every attempt uses a fresh `worker_result` challenge for the identical frozen result; `409` conflicts and other definitive rejections are never retried.
+- A receipt is the Controller's acceptance acknowledgement, not proof that the computation was correct. The client verifies `task_id`, `attempt_id`, `worker_id`, `controller_epoch`, `status`, `task_version`, `result_digest` (against `ExecutionResponse.result_digest()`), and `accepted_at`. A mismatched receipt raises `ReceiptValidationError` and must not be treated as confirmation that the result was accepted.
+- Failures are classified as transport errors (`WorkerConnectTimeout`/`WorkerConnectError` before the request is sent, `WorkerReadTimeout`/`WorkerRequestSendError` after it), authentication, authorization, attempt-not-found, attempt-expired, conflict, request-rejected, rate-limited, service-unavailable, protocol, and receipt-validation errors. HTTP `401` is reported as a credential or registration configuration problem rather than merged with other failures.
+- `HttpTransport` requires HTTPS for remote Controllers, permits plain HTTP only for loopback, keeps certificate and hostname verification enabled (no option disables it), never follows redirects, separates connect and read timeouts, preserves every HTTP status, and bounds response bodies to 1 MiB by default. Its `post()` method retains the original registration/heartbeat contract.
+- Current limitations: this stage provides no execution loop, background consumer, GPU/CUDA executor, result persistence queue, or multi-Controller coordination. Those belong to later stages.

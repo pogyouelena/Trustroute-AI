@@ -30,31 +30,13 @@ from worker.config import (
     load_worker_config
 )
 
+from worker.errors import (
+    HTTPStatusError,
+    IdentityMismatch,
+    WorkerError
+)
+
 from worker.transport import HttpTransport
-
-
-# ======================================
-# Worker Exceptions
-# ======================================
-
-class WorkerError(RuntimeError):
-    pass
-
-
-class HTTPStatusError(WorkerError):
-
-    def __init__(self, path, status):
-
-        self.path = path
-        self.status = status
-
-        super().__init__(
-            f"{path}: HTTP {status}"
-        )
-
-
-class IdentityMismatch(WorkerError):
-    pass
 
 
 # ======================================
