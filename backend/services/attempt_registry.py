@@ -42,6 +42,7 @@ class AttemptRegistry:
         self._controller_epoch = controller_epoch if controller_epoch is not None else uuid4()
         self._lock = RLock()
         self._attempts: dict[UUID, ExecutionAttempt] = {}
+        self._active_attempt_ids: dict[UUID, None] = {}
         self._latest_by_task: dict[str, UUID] = {}
         self._receipts: dict[UUID, ResultReceipt] = {}
 
@@ -174,10 +175,11 @@ class AttemptRegistry:
         """Return active attempts due for explicit expiration."""
         _require_aware(now)
         with self._lock:
+            active_attempts = (self._attempts[attempt_id] for attempt_id in self._active_attempt_ids)
             return [
                 attempt.model_copy(deep=True)
-                for attempt in self._attempts.values()
-                if attempt.status in _ACTIVE_STATUSES and now >= attempt.expires_at
+                for attempt in active_attempts
+                if now >= attempt.expires_at
             ]
 
     def _get_attempt(self, attempt_id: UUID) -> ExecutionAttempt:
@@ -195,6 +197,10 @@ class AttemptRegistry:
         if commit is not None:
             commit()
         self._attempts[attempt.attempt_id] = attempt
+        if attempt.status in _ACTIVE_STATUSES:
+            self._active_attempt_ids[attempt.attempt_id] = None
+        else:
+            self._active_attempt_ids.pop(attempt.attempt_id, None)
         return snapshot
 
 

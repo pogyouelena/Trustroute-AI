@@ -3,7 +3,10 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from functools import partial
+from threading import Lock
 
+import anyio
 from fastapi import FastAPI
 from pydantic import TypeAdapter, ValidationError
 
@@ -24,6 +27,7 @@ from backend.scheduler.router import SchedulerRouter
 from backend.scheduler.scorer import SchedulerScorer
 from backend.services.attempt_registry import AttemptRegistry
 from backend.services.execution import ExecutionDispatcher
+from backend.services.execution_runner import ExecutionRunner
 from backend.tasks.registry import TaskRegistry
 from backend.tasks.service import TaskService
 from backend.tasks.task_queue import TaskQueue
@@ -39,32 +43,50 @@ _audit_actor_id = TypeAdapter(AuditActorID)
 
 
 @asynccontextmanager
-async def _execution_lifespan(app: FastAPI) -> AsyncIterator[None]:
-    node_registry = app.state.node_registry
-    task_service = TaskService(TaskRegistry(), TaskQueue())
-    dispatcher = ExecutionDispatcher(
-        task_service=task_service,
-        node_registry=node_registry,
-        scheduler_engine=SchedulerEngine(),
-        scheduler_scorer=SchedulerScorer(),
-        scheduler_router=SchedulerRouter(),
-        attempt_registry=AttemptRegistry(),
-        clock=lambda: datetime.now(timezone.utc),
-    )
+async def _execution_lifespan(
+    app: FastAPI, *, tick_interval: float, max_tasks_per_tick: int,
+) -> AsyncIterator[None]:
+    with app.state._execution_lifespan_lock:
+        if hasattr(app.state, "execution_runner"):
+            raise RuntimeError("Controller execution lifespan is already active")
 
-    app.state.task_service = task_service
-    app.state.execution_dispatcher = dispatcher
+        task_service = TaskService(TaskRegistry(), TaskQueue())
+        dispatcher = ExecutionDispatcher(
+            task_service=task_service,
+            node_registry=app.state.node_registry,
+            scheduler_engine=SchedulerEngine(),
+            scheduler_scorer=SchedulerScorer(),
+            scheduler_router=SchedulerRouter(),
+            attempt_registry=AttemptRegistry(),
+            clock=lambda: datetime.now(timezone.utc),
+        )
+        runner = ExecutionRunner(
+            dispatcher, tick_interval=tick_interval, max_tasks_per_tick=max_tasks_per_tick,
+        )
+        app.state.task_service = task_service
+        app.state.execution_dispatcher = dispatcher
+        app.state.execution_runner = runner
+
     try:
-        yield
+        async with anyio.create_task_group() as group:
+            group.start_soon(runner.run)
+            try:
+                yield
+            finally:
+                runner.request_stop()
     finally:
-        del app.state.execution_dispatcher
-        del app.state.task_service
+        with app.state._execution_lifespan_lock:
+            del app.state.execution_runner
+            del app.state.execution_dispatcher
+            del app.state.task_service
 
 
 def create_app(
     node_secrets: dict[str, str] | None = None,
     *,
     audit_logger: AuditLogger | None = None,
+    execution_tick_interval: float = 1.0,
+    execution_max_tasks_per_tick: int = 16,
 ):
 
     app = FastAPI(
@@ -74,8 +96,13 @@ def create_app(
             "AI Compute Orchestration Platform"
         ),
         version="0.3.0",
-        lifespan=_execution_lifespan,
+        lifespan=partial(
+            _execution_lifespan,
+            tick_interval=execution_tick_interval,
+            max_tasks_per_tick=execution_max_tasks_per_tick,
+        ),
     )
+    app.state._execution_lifespan_lock = Lock()
 
     # Node registry
     app.state.node_registry = NodeRegistry(
