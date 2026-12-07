@@ -76,11 +76,15 @@ class TaskRegistry:
 
     def get_task(self, task_id: str) -> TaskRecord:
         """Return a detached snapshot of the current record."""
+        return self._get_published_task(task_id).model_copy(deep=True)
+
+    def _get_published_task(self, task_id: str) -> TaskRecord:
+        """Borrow a read-only record internally without copying arbitrary input."""
         with self._lock:
             record = self._tasks.get(task_id)
             if record is None:
                 raise TaskNotFound(task_id)
-        return record.model_copy(deep=True)
+            return record
 
     def list_tasks(self, status: TaskStatus | None = None) -> list[TaskRecord]:
         """Snapshot matching tasks in creation order, breaking ties by task ID."""
@@ -118,19 +122,22 @@ class TaskRegistry:
         target_status: TaskStatus,
         *,
         owner: object,
+        publish_only: bool = False,
         **changes: object,
-    ) -> TaskRecord:
+    ) -> TaskRecord | None:
         """Claim at scheduling and preserve ownership through terminal states."""
         if owner is None:
             raise ValueError("An execution owner is required")
-        return self._commit_update(
+        updated = self._commit_update(
             task_id,
             expected_version,
             changes,
             prepare=partial(prepare_transition, target_status=target_status),
             execution_owner=owner,
             claim_execution=target_status is TaskStatus.SCHEDULED,
+            publish_only=publish_only,
         )
+        return None if publish_only else updated
 
     def _commit_update(
         self,
@@ -141,6 +148,7 @@ class TaskRegistry:
         prepare: Callable[[TaskRecord, dict[str, object], datetime], None] | None = None,
         execution_owner: object | None = None,
         claim_execution: bool = False,
+        publish_only: bool = False,
     ) -> TaskRecord:
         with self._lock:
             task_lock = self._task_locks.get(task_id)
@@ -170,20 +178,26 @@ class TaskRegistry:
                 fields = ", ".join(sorted(protected))
                 raise ValueError(f"Cannot update protected fields: {fields}")
 
-            working = current.model_copy(deep=True)
+            working = current if publish_only else current.model_copy(deep=True)
             detached_changes = deepcopy(changes)
             # Preserve unchanged Python payloads that model_dump would serialize.
             detached_changes.setdefault("result", working.result)
             now = datetime.now(timezone.utc)
             if prepare is not None:
                 prepare(working, detached_changes, now)
-            updated = working.with_updates(
-                request=working.request,
-                task_version=current.task_version + 1,
-                updated_at=now,
-                **detached_changes,
+            detached_changes.update(
+                request=working.request, task_version=current.task_version + 1, updated_at=now,
             )
-            snapshot = updated.model_copy(deep=True)
+            if publish_only:
+                # An HTTP Start only publishes lifecycle metadata. Keep the
+                # protected input private without running any payload copy hooks.
+                fields = working.model_dump(mode="python", exclude={"request", "result"})
+                fields.update(detached_changes)
+                updated = TaskRecord.model_validate(fields)
+                snapshot = updated
+            else:
+                updated = working.with_updates(**detached_changes)
+                snapshot = updated.model_copy(deep=True)
 
             with self._lock:
                 if current_owner is None and execution_owner is not None:

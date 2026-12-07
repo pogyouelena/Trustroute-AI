@@ -18,6 +18,7 @@ from backend.api.routes_runtime import (
     router as runtime_router
 )
 from backend.api.routes_trust import router as trust_router
+from backend.api.routes_worker import router as worker_router
 
 from backend.audit.audit_logger import AuditLogger, AuditWriteError, JSONLAuditLogger
 from backend.audit.audit_models import AuditActorID
@@ -159,6 +160,7 @@ def create_app(
 
     app.include_router(runtime_router)
     app.include_router(trust_router)
+    app.include_router(worker_router)
 
     return app
 

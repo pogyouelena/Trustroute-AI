@@ -34,6 +34,11 @@ class TaskService:
         with self._lock:
             return self._registry.get_task(task_id)
 
+    def _get_published_task(self, task_id: str) -> TaskRecord:
+        """Borrow a task for a read-only operation under execution coordination."""
+        with self._lock:
+            return self._registry._get_published_task(task_id)
+
     def list_tasks(self, status: TaskStatus | None = None) -> list[TaskRecord]:
         with self._lock:
             return self._registry.list_tasks(status)
@@ -94,12 +99,14 @@ class TaskService:
         target_status: TaskStatus,
         *,
         owner: object,
+        publish_only: bool = False,
         **changes: object,
-    ) -> TaskRecord:
+    ) -> TaskRecord | None:
         """Apply a dispatcher transition for a task already removed from the queue."""
         with self._lock:
             return self._registry._transition_execution_task(
-                task_id, expected_version, target_status, owner=owner, **changes,
+                task_id, expected_version, target_status, owner=owner,
+                publish_only=publish_only, **changes,
             )
 
     def _queued_record(self, task_id: str) -> TaskRecord | None:

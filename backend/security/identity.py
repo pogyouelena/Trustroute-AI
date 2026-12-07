@@ -12,7 +12,7 @@ from typing import Callable
 
 from backend.core.config import validate_unique_node_secrets
 from backend.models.identity import NodeIdentity
-from backend.security.execution_body import execution_body_digest
+from backend.security.execution_body import canonical_execution_body, execution_body_digest
 
 
 EXECUTION_SIGNING_PURPOSES = frozenset({"worker_poll", "worker_start", "worker_result"})
@@ -125,6 +125,10 @@ class AuthenticationChallenge:
 # 5. Identity Authenticator
 # ======================================
 
+class ChallengeCapacityExceeded(ValueError):
+    """Raised when pending authentication challenge capacity is exhausted."""
+
+
 class IdentityAuthenticator:
     """
     Challenge-response authentication for identity, registration, heartbeat and execution.
@@ -208,7 +212,7 @@ class IdentityAuthenticator:
                 or sum(challenge.node_id == node_id for challenge in self._challenges.values())
                 >= self._max_pending_per_node
             ):
-                raise ValueError("Too many pending authentication challenges")
+                raise ChallengeCapacityExceeded("Too many pending authentication challenges")
 
             # Generate a random one-time nonce
 
@@ -251,15 +255,26 @@ class IdentityAuthenticator:
         *,
         purpose: str,
         body: dict[str, object] | bytes,
+        body_contains_signature: bool = False,
     ) -> str | None:
         """Verify the complete operation body and return the authenticated node ID.
 
         The caller must choose the purpose for the operation being handled.
         Treat node_id as a credential selector and use the return value as identity.
+        For an inline proof, pass the original body. Only its signature is
+        excluded from the digest.
         """
         if not isinstance(purpose, str) or purpose not in EXECUTION_SIGNING_PURPOSES:
             return None
         try:
+            if body_contains_signature:
+                body = json.loads(canonical_execution_body(body))
+                if (
+                    body.pop("signature", None) != signature
+                    or body.get("node_id") != node_id
+                    or body.get("nonce") != nonce
+                ):
+                    raise ValueError("Execution proof does not match the request")
             digest = execution_body_digest(body)
         except ValueError:
             # A malformed body fails verification and still consumes a matching nonce.

@@ -176,6 +176,8 @@ class NodeRegistry:
         self,
         node_id: str,
         authorize: Callable[[ComputeNode], None],
+        *,
+        refresh_runtime: bool = True,
     ) -> None:
         """Run a bounded internal authorization against a fresh snapshot.
 
@@ -188,7 +190,7 @@ class NodeRegistry:
                 raise NodeNotFound(node_id)
 
         with trust_lock:
-            node = self.get(node_id)
+            node = self.get(node_id) if refresh_runtime else self.get_live_snapshot(node_id)
             if node is None:
                 raise NodeNotFound(node_id)
             authorize(node)

@@ -16,6 +16,7 @@ from backend.models.execution import (
     ExecutionResponse,
     ResultReceipt,
 )
+from backend.models.execution_wire import ExecutionWireError, encode_execution_grant
 from backend.models.node import ComputeNode
 from backend.models.result import TaskResult
 from backend.models.task import TaskStatus
@@ -212,31 +213,70 @@ class ExecutionDispatcher:
 
     def start(self, task_id: str, attempt_id: UUID, worker_id: str) -> ExecutionRequest:
         """Issue one in-process grant to the selected, currently authorized Worker."""
+        grant = self._start(task_id, attempt_id, worker_id, controller_epoch=None)
+        assert isinstance(grant, ExecutionRequest)
+        return grant
+
+    def start_http(
+        self, task_id: str, attempt_id: UUID, worker_id: str, *, controller_epoch: UUID,
+    ) -> bytes:
+        """Issue an epoch-bound grant as already prepared JSON bytes."""
+        if not isinstance(controller_epoch, UUID):
+            raise ExecutionDenied("controller_epoch_mismatch")
+        grant = self._start(task_id, attempt_id, worker_id, controller_epoch=controller_epoch)
+        assert isinstance(grant, bytes)
+        return grant
+
+    def _start(
+        self, task_id: str, attempt_id: UUID, worker_id: str, *, controller_epoch: UUID | None,
+    ) -> ExecutionRequest | bytes:
         with self._attempts.coordination():
             attempt = self._attempts.get_attempt(attempt_id)
             self._check_identity(attempt, task_id, worker_id)
+            wire = controller_epoch is not None
+            if wire and controller_epoch != attempt.controller_epoch:
+                raise ExecutionDenied("controller_epoch_mismatch")
             if attempt.status is AttemptStatus.EXPIRED:
                 raise AttemptExpired("Execution attempt expired")
-            task = self._tasks.get_task(task_id)
+            task = self._tasks._get_published_task(task_id) if wire else self._tasks.get_task(task_id)
             if task.status is not TaskStatus.SCHEDULED or attempt.status is not AttemptStatus.OFFERED:
                 raise ExecutionDenied("attempt_not_offered")
             if not self._selection_matches(task, attempt):
                 raise ExecutionDenied("selection_mismatch")
 
-            request = ExecutionRequest(offer=ExecutionOffer.from_attempt(attempt), request=task.request)
+            offer = ExecutionOffer.from_attempt(attempt)
+            grant: ExecutionRequest | bytes | ExecutionWireError
+            if wire:
+                # Prepare before taking the trust lock. Check fresh eligibility
+                # afterward, including expiry, even if the response cannot be encoded.
+                try:
+                    grant = encode_execution_grant(offer, task.request)
+                except ExecutionWireError as error:
+                    grant = error
+            else:
+                grant = ExecutionRequest(offer=offer, request=task.request)
             try:
-                self._nodes.authorize_execution(
-                    worker_id, partial(self._authorize_start, task, attempt),
+                authorize = partial(
+                    self._authorize_start, task, attempt,
+                    wire=wire, wire_error=grant if isinstance(grant, ExecutionWireError) else None,
                 )
+                if wire:
+                    self._nodes.authorize_execution(worker_id, authorize, refresh_runtime=False)
+                else:
+                    self._nodes.authorize_execution(worker_id, authorize)
             except NodeNotFound:
-                self._require_unexpired(attempt, task, self._now())
+                self._require_unexpired(attempt, task, self._now(), publish_only=wire)
                 raise ExecutionDenied("node_not_found") from None
-        return request
+            assert not isinstance(grant, ExecutionWireError)
+            return grant
 
-    def _authorize_start(self, task: TaskRecord, attempt: ExecutionAttempt, node: ComputeNode) -> None:
+    def _authorize_start(
+        self, task: TaskRecord, attempt: ExecutionAttempt, node: ComputeNode, *,
+        wire: bool, wire_error: ExecutionWireError | None,
+    ) -> None:
         runtime = evaluate_runtime_eligibility(node, task.request)
         now = self._now()
-        self._require_unexpired(attempt, task, now)
+        self._require_unexpired(attempt, task, now, publish_only=wire)
         trust = evaluate_trust_eligibility(node, task.request, now=now)
         if not trust.eligible:
             raise ExecutionDenied(trust.reason_code)
@@ -244,12 +284,13 @@ class ExecutionDispatcher:
             raise ExecutionDenied("trust_version_changed")
         if not runtime.eligible:
             raise ExecutionDenied(runtime.reason_code)
+        if wire_error is not None:
+            raise wire_error
 
+        transition = self._publish_execution_transition if wire else self._transition_execution_task
         self._attempts.start_attempt(
             attempt.attempt_id, now,
-            commit=partial(
-                self._transition_execution_task, task.task_id, task.task_version, TaskStatus.RUNNING,
-            ),
+            commit=partial(transition, task.task_id, task.task_version, TaskStatus.RUNNING),
         )
 
     def submit_result(self, worker_id: str, response: ExecutionResponse) -> ResultReceipt:
@@ -336,20 +377,26 @@ class ExecutionDispatcher:
                 for attempt in self._attempts.list_expired(now)
             ]
 
-    def _require_unexpired(self, attempt: ExecutionAttempt, task: TaskRecord, now: datetime) -> None:
+    def _require_unexpired(
+        self, attempt: ExecutionAttempt, task: TaskRecord, now: datetime, *, publish_only: bool = False,
+    ) -> None:
         if attempt.status is AttemptStatus.EXPIRED:
             raise AttemptExpired("Execution attempt expired")
         if attempt.status in _ACTIVE_ATTEMPTS and now >= attempt.expires_at:
-            self._expire(attempt, task, now)
+            self._expire(attempt, task, now, publish_only=publish_only)
             raise AttemptExpired("Execution attempt expired")
 
-    def _expire(self, attempt: ExecutionAttempt, task: TaskRecord, now: datetime) -> ExecutionAttempt:
+    def _expire(
+        self, attempt: ExecutionAttempt, task: TaskRecord, now: datetime, *, publish_only: bool = False,
+    ) -> ExecutionAttempt:
+        transition = self._publish_execution_transition if publish_only else self._transition_execution_task
+
         def fail_task() -> None:
             if (
                 task.status in {TaskStatus.SCHEDULED, TaskStatus.RUNNING}
                 and self._selection_matches(task, attempt)
             ):
-                self._transition_execution_task(
+                transition(
                     task.task_id, task.task_version, TaskStatus.FAILED,
                     error_code="execution_timeout",
                 )
@@ -361,8 +408,17 @@ class ExecutionDispatcher:
     def _transition_execution_task(
         self, task_id: str, expected_version: int, target_status: TaskStatus, **changes: object,
     ) -> TaskRecord:
-        return self._tasks._transition_execution_task(
+        updated = self._tasks._transition_execution_task(
             task_id, expected_version, target_status, owner=self._attempts, **changes,
+        )
+        assert updated is not None
+        return updated
+
+    def _publish_execution_transition(
+        self, task_id: str, expected_version: int, status: TaskStatus, **changes: object,
+    ) -> None:
+        self._tasks._transition_execution_task(
+            task_id, expected_version, status, owner=self._attempts, publish_only=True, **changes,
         )
 
     @staticmethod

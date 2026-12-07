@@ -401,3 +401,75 @@ def test_global_challenge_limit_preserves_existing_nonces_and_reclaims_expired_s
     now[0] = 130.0
     assert authenticator.issue_challenge(SECOND_NODE_ID, purpose="worker_result").node_id == SECOND_NODE_ID
     assert authenticator.verify_execution(NODE_ID, *expired_proof, purpose="worker_poll", body={}) is None
+
+
+def _issue_inline_poll_proof(authenticator, secret):
+    purpose = "worker_poll"
+    nonce = authenticator.issue_challenge(NODE_ID, purpose=purpose).nonce
+    body = {
+        "node_id": NODE_ID,
+        "nonce": nonce,
+        "nested": {"signature": "signed operation data", "version": 1},
+    }
+    signature = create_signature(
+        NODE_ID, nonce, secret, purpose=purpose, payload_digest=execution_body_digest(body),
+    )
+    return {**body, "signature": signature}
+
+
+def test_inline_execution_digest_keeps_nested_signature(credentials):
+    authenticator, secret = credentials
+    proof = _issue_inline_poll_proof(authenticator, secret)
+
+    assert authenticator.verify_execution(
+        NODE_ID, proof["nonce"], proof["signature"], purpose="worker_poll",
+        body=canonical_execution_body(proof), body_contains_signature=True,
+    ) == NODE_ID
+
+
+def test_non_inline_execution_still_signs_fields_named_signature(credentials):
+    authenticator, secret = credentials
+    purpose = "worker_result"
+    body = {"signature": "operation data", "nested": {"signature": "nested operation data"}}
+    nonce, signature = issue_execution_proof(authenticator, secret, body, purpose=purpose)
+
+    assert authenticator.verify_execution(
+        NODE_ID, nonce, signature, purpose=purpose, body=canonical_execution_body(body),
+    ) == NODE_ID
+
+
+@pytest.mark.parametrize(
+    "tampering",
+    ["nested-signature", "inline-signature", "node-selector", "nonce", "duplicate-key", "malformed"],
+)
+def test_invalid_inline_proofs_consume_a_matching_challenge(credentials, tampering):
+    authenticator, secret = credentials
+    proof = _issue_inline_poll_proof(authenticator, secret)
+    correct_body = canonical_execution_body(proof)
+    if tampering == "nested-signature":
+        replacement = {**proof["nested"], "signature": "changed"}
+        invalid_body = canonical_execution_body({**proof, "nested": replacement})
+    elif tampering == "inline-signature":
+        signature = proof["signature"]
+        changed_signature = ("0" if signature[0] != "0" else "1") + signature[1:]
+        invalid_body = canonical_execution_body({**proof, "signature": changed_signature})
+    elif tampering == "node-selector":
+        invalid_body = canonical_execution_body({**proof, "node_id": SECOND_NODE_ID})
+    elif tampering == "nonce":
+        nonce = proof["nonce"]
+        changed_nonce = ("0" if nonce[0] != "0" else "1") + nonce[1:]
+        invalid_body = canonical_execution_body({**proof, "nonce": changed_nonce})
+    elif tampering == "duplicate-key":
+        invalid_body = correct_body.replace(b'"version":1', b'"version":1,"version":2')
+        assert invalid_body != correct_body
+    else:
+        invalid_body = correct_body[:-1]
+
+    assert authenticator.verify_execution(
+        NODE_ID, proof["nonce"], proof["signature"], purpose="worker_poll",
+        body=invalid_body, body_contains_signature=True,
+    ) is None
+    assert authenticator.verify_execution(
+        NODE_ID, proof["nonce"], proof["signature"], purpose="worker_poll",
+        body=correct_body, body_contains_signature=True,
+    ) is None
