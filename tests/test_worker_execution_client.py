@@ -42,6 +42,7 @@ from worker.errors import (
     IdentityMismatch,
     ReceiptValidationError,
     ResultOutcomeUnknown,
+    StartNotSent,
     StartOutcomeUnknown,
     WorkerAttemptExpired,
     WorkerAttemptNotFound,
@@ -933,8 +934,7 @@ def test_start_treats_unverified_grant_bindings_as_unknown_outcome(failure):
         (410, WorkerAttemptExpired),
         (413, WorkerRequestRejected),
         (422, WorkerRequestRejected),
-        (500, WorkerServiceUnavailable),
-        (503, WorkerServiceUnavailable),
+        (429, WorkerRateLimited),
     ],
 )
 def test_start_classifies_definitive_http_failures(status, error_type):
@@ -950,6 +950,51 @@ def test_start_classifies_definitive_http_failures(status, error_type):
     assert error.value.status == status
     assert transport.count(START_PATH) == 1
     assert SECRET not in str(error.value)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_start_server_error_after_send_is_outcome_unknown_and_not_retried(status):
+    transport = FakeTransport()
+    client = make_client(transport)
+    offer = polled_offer(client, transport)
+    transport.on(START_PATH, HttpResponse(status, json_bytes({"detail": PAYLOAD_MARKER})))
+
+    with pytest.raises(StartOutcomeUnknown) as error:
+        client.start(offer)
+
+    assert PAYLOAD_MARKER not in str(error.value)
+    assert transport.paths == [CHALLENGE_PATH, POLL_PATH, CHALLENGE_PATH, START_PATH]
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_start_challenge_server_error_is_a_pre_send_failure(status):
+    transport = FakeTransport()
+    client = make_client(transport)
+    offer = polled_offer(client, transport)
+    transport.fail(CHALLENGE_PATH, HttpResponse(status, b"{}"))
+
+    with pytest.raises(WorkerServiceUnavailable) as error:
+        client.start(offer)
+
+    assert error.value.status == status
+    assert transport.paths == [CHALLENGE_PATH, POLL_PATH, CHALLENGE_PATH]
+
+
+def test_start_checks_local_send_guard_after_fetching_challenge():
+    transport = FakeTransport()
+    client = make_client(transport)
+    offer = polled_offer(client, transport)
+    guarded_paths = []
+
+    def before_send():
+        guarded_paths.extend(transport.paths)
+        return False
+
+    with pytest.raises(StartNotSent):
+        client.start(offer, before_send=before_send)
+
+    assert guarded_paths == [CHALLENGE_PATH, POLL_PATH, CHALLENGE_PATH]
+    assert transport.paths == guarded_paths
 
 
 @pytest.mark.parametrize(
@@ -1035,6 +1080,28 @@ def test_start_rejects_an_oversized_grant_as_unknown_outcome():
         client.start(offer)
 
 
+@pytest.mark.parametrize(
+    "wire_payload",
+    [
+        pytest.param(b'{"value":1e999}', id="nonfinite-exponent"),
+        pytest.param(b"[" * 33 + b"0" + b"]" * 33, id="excessive-depth"),
+    ],
+)
+def test_start_rejects_payload_outside_the_execution_wire_contract(wire_payload):
+    transport = FakeTransport()
+    client = make_client(transport)
+    offer = polled_offer(client, transport)
+    grant = grant_response(offer)
+    marker = json_bytes(task_request(offer.task_id).payload)
+    assert marker in grant.body
+    transport.on(START_PATH, HttpResponse(200, grant.body.replace(marker, wire_payload, 1)))
+
+    with pytest.raises(StartOutcomeUnknown):
+        client.start(offer)
+
+    assert transport.count(START_PATH) == 1
+
+
 def test_start_does_not_follow_an_unexpected_redirect():
 
     transport = FakeTransport()
@@ -1065,6 +1132,22 @@ def test_start_requires_a_poll_offer_and_makes_no_request():
 # ======================================
 # D. Result Submission
 # ======================================
+
+
+def test_prepare_result_detaches_result_without_contacting_the_controller():
+    transport = FakeTransport()
+    client = make_client(transport)
+    offer = polled_offer(client, transport)
+    output = {"tokens": ["first"]}
+    result = make_result(offer, output=output)
+    requests = transport.paths.copy()
+
+    prepared = client.prepare_result(result)
+    result.output["tokens"].append("second")
+
+    assert prepared.output == {"tokens": ["first"]}
+    assert prepared is not result
+    assert transport.paths == requests
 
 
 def test_result_success_returns_a_validated_receipt():

@@ -5,8 +5,10 @@ import time
 
 from http.client import HTTPException
 from pathlib import Path
+from threading import Event, Lock, Thread
 
 import psutil
+from pydantic import ValidationError
 
 from backend.models.node import ComputeNode
 
@@ -33,9 +35,12 @@ from worker.config import (
 from worker.errors import (
     HTTPStatusError,
     IdentityMismatch,
-    WorkerError
+    WorkerError,
+    WorkerProtocolError
 )
 
+from worker.execution_client import WorkerExecutionClient
+from worker.execution_loop import WorkerExecutionConfig, WorkerExecutionLoop
 from worker.transport import HttpTransport
 
 
@@ -53,7 +58,11 @@ class WorkerAgent:
         collect,
         interval=5.0,
         clock=time.monotonic,
-        sleep=time.sleep
+        sleep=time.sleep,
+        *,
+        executor=None,
+        execution_transport=None,
+        execution_config=None
     ):
 
         self.identity = identity
@@ -68,16 +77,41 @@ class WorkerAgent:
 
         self.registered = False
 
+        self.execution_loop = None
+        self._heartbeat_stop = Event()
+        self._heartbeat_ready = Event()
+        self._execution_stop = Event()
+        self._heartbeat_error = None
+        self._run_lock = Lock()
+
+        if executor is None:
+            if execution_transport is not None or execution_config is not None:
+                raise ValueError("Worker execution requires an explicit executor")
+        else:
+            client = WorkerExecutionClient(
+                identity.node_id, secret, execution_transport,
+                sleep=self._execution_stop.wait,
+            )
+            self.execution_loop = WorkerExecutionLoop(
+                client, executor,
+                config=execution_config if execution_config is not None else WorkerExecutionConfig(),
+                clock=clock,
+                ready=self._heartbeat_ready.is_set,
+                stop_signal=self._execution_stop,
+            )
+
     # ==================================
     # 1. Checked HTTP Request
     # ==================================
 
     def checked_post(self, path, payload):
 
-        status, data = self.post(
-            path,
-            payload
-        )
+        try:
+            status, data = self.post(path, payload)
+        except ValueError:
+            if self.execution_loop is not None:
+                raise WorkerProtocolError("Invalid Controller response") from None
+            raise
 
         if status not in {200, 201}:
 
@@ -87,9 +121,7 @@ class WorkerAgent:
             )
 
         if not isinstance(data, dict):
-            raise WorkerError(
-                "Invalid Controller response"
-            )
+            raise self._invalid_response("Invalid Controller response")
 
         return status, data
 
@@ -99,7 +131,12 @@ class WorkerAgent:
 
     def check_identity(self, data):
 
-        node = ComputeNode.model_validate(data)
+        try:
+            node = ComputeNode.model_validate(data)
+        except ValidationError:
+            if self.execution_loop is not None:
+                raise WorkerProtocolError("Invalid Controller node response") from None
+            raise
 
         if (
             registration_digest(node.identity)
@@ -189,7 +226,7 @@ class WorkerAgent:
             or not re.fullmatch(r"[0-9a-f]{64}", nonce)
         ):
 
-            raise WorkerError(
+            raise self._invalid_response(
                 "Invalid heartbeat challenge"
             )
 
@@ -208,7 +245,7 @@ class WorkerAgent:
         )
 
         if status != 200:
-            raise WorkerError(
+            raise self._invalid_response(
                 "Unexpected heartbeat response"
             )
 
@@ -240,10 +277,96 @@ class WorkerAgent:
     # ==================================
 
     def run_forever(self):
+        """Run registration and heartbeat, and execution when explicitly enabled."""
+        if not self._run_lock.acquire(blocking=False):
+            raise WorkerError("Worker agent already running")
+        try:
+            if self.execution_loop is None:
+                self._run_heartbeat()
+            else:
+                self._run_with_execution()
+        finally:
+            self._run_lock.release()
+
+    def _run_with_execution(self):
+        loop = self.execution_loop
+        finished = Event()
+        execution_errors = []
+
+        def drive_execution():
+            try:
+                loop.run()
+            except BaseException as exc:
+                # Transfer shutdown signals and execution failures to the caller.
+                execution_errors.append(exc)
+            finally:
+                finished.set()
+
+        heartbeat = Thread(target=self._run_managed_heartbeat, name="worker-heartbeat")
+        execution = Thread(target=drive_execution, name="worker-execution")
+        interrupted = False
+        try:
+            if not self._execution_stop.is_set():
+                heartbeat.start()
+            execution.start()
+            while not finished.is_set():
+                try:
+                    finished.wait()
+                except KeyboardInterrupt:
+                    interrupted = True
+                    self.request_stop()
+        finally:
+            self.request_stop()
+            # Keep heartbeats active while an authorized task and its result drain.
+            if execution.ident is not None:
+                execution.join()
+            self._heartbeat_stop.set()
+            if heartbeat.ident is not None:
+                heartbeat.join()
+
+        if interrupted:
+            raise KeyboardInterrupt
+        if self._heartbeat_error is not None:
+            raise self._heartbeat_error
+        if execution_errors:
+            raise execution_errors[0]
+
+    def request_stop(self):
+        """Stop new execution, allowing authorized work to finish before heartbeat stops."""
+        if self.execution_loop is None:
+            self._heartbeat_stop.set()
+        else:
+            self.execution_loop.request_stop()
+
+    def _invalid_response(self, message):
+        error = WorkerError if self.execution_loop is None else WorkerProtocolError
+        return error(message)
+
+    def _run_managed_heartbeat(self):
+        try:
+            self._run_heartbeat()
+        except (IdentityMismatch, HTTPStatusError, WorkerProtocolError) as exc:
+            self._heartbeat_error = exc
+        except RegistrationError:
+            self._heartbeat_error = WorkerProtocolError("Invalid Controller registration response")
+        except Exception:
+            self._heartbeat_error = WorkerError("Worker heartbeat stopped unexpectedly")
+        finally:
+            self._heartbeat_ready.clear()
+            self.execution_loop.request_stop(authorization_lost=not self._heartbeat_stop.is_set())
+
+    def _heartbeat_pause(self, delay):
+        if self.execution_loop is not None or self.sleep is time.sleep:
+            self._heartbeat_stop.wait(delay)
+        else:
+            self.sleep(delay)
+
+    def _run_heartbeat(self):
 
         failures = 0
+        heartbeat_auth_failed = False
 
-        while True:
+        while not self._heartbeat_stop.is_set():
 
             started = self.clock()
 
@@ -267,6 +390,23 @@ class WorkerAgent:
                 psutil.Error
             ) as exc:
 
+                self._heartbeat_ready.clear()
+                if self.execution_loop is not None and isinstance(exc, (RegistrationError, WorkerProtocolError)):
+                    raise
+                if (
+                    self.execution_loop is not None
+                    and isinstance(exc, HTTPStatusError)
+                    and exc.status in {401, 403}
+                ):
+                    if (
+                        exc.path not in {"/api/v1/runtime/challenge", "/api/v1/runtime/heartbeat"}
+                        or heartbeat_auth_failed
+                    ):
+                        raise
+                    # A Controller restart invalidates registration and outstanding nonces.
+                    # Allow one re-registration before treating authentication failure as fatal.
+                    heartbeat_auth_failed = True
+
                 failures += 1
 
                 delay = min(
@@ -285,11 +425,13 @@ class WorkerAgent:
                     f"retry in {delay}s"
                 )
 
-                self.sleep(delay)
+                self._heartbeat_pause(delay)
 
                 continue
 
             failures = 0
+            heartbeat_auth_failed = False
+            self._heartbeat_ready.set()
 
             runtime = node.runtime
 
@@ -306,7 +448,7 @@ class WorkerAgent:
 
             elapsed = self.clock() - started
 
-            self.sleep(
+            self._heartbeat_pause(
                 max(0.1, self.interval - elapsed)
             )
 

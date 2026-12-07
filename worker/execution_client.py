@@ -21,7 +21,7 @@ import time
 
 from copy import deepcopy
 from datetime import datetime
-from typing import Annotated, Literal, NoReturn, Protocol
+from typing import Annotated, Callable, Literal, NoReturn, Protocol
 
 from pydantic import (
     AwareDatetime,
@@ -50,6 +50,7 @@ from backend.security.identity import create_signature
 from worker.errors import (
     ReceiptValidationError,
     ResultOutcomeUnknown,
+    StartNotSent,
     StartOutcomeUnknown,
     WorkerAttemptExpired,
     WorkerAttemptNotFound,
@@ -398,13 +399,19 @@ class WorkerExecutionClient:
     # Start
     # ==================================
 
-    def start(self, offer: PollOffer) -> ExecutionRequest:
+    def start(
+        self,
+        offer: PollOffer,
+        *,
+        before_send: Callable[[], bool] | None = None
+    ) -> ExecutionRequest:
         """Exchange a Poll offer for one authorized execution grant.
 
-        Start is deliberately not retried: a transport failure after the request
-        is sent raises ``StartOutcomeUnknown``. A response that cannot be fully
-        validated also raises ``StartOutcomeUnknown`` because the Controller may
-        have committed the grant. Only a completely validated grant is returned.
+        Start is deliberately single-use. A transport failure after sending, a
+        server error, or an invalid response raises ``StartOutcomeUnknown``
+        because the Controller may have committed the grant. Only a completely
+        validated grant is returned. An optional guard can decline to send
+        Start after the challenge exchange completes.
         """
 
         if not isinstance(offer, PollOffer):
@@ -417,6 +424,8 @@ class WorkerExecutionClient:
         }
 
         wire, _challenge = self._signed_request("worker_start", fields)
+        if before_send is not None and not before_send():
+            raise StartNotSent()
 
         try:
             response = self._transport.request(
@@ -437,18 +446,15 @@ class WorkerExecutionClient:
         self._log_response("start", response)
 
         if response.status != 200:
-            if response.status not in _STATUS_ERROR_TYPES:
-                # An unexpected status (for example a redirect or proxy error)
-                # means the Controller may still have committed the grant.
+            if 500 <= response.status < 600 or response.status not in _STATUS_ERROR_TYPES:
+                # Even a known 5xx may have been generated after grant commit.
                 raise StartOutcomeUnknown()
             _raise_http(response.status, "Start")
 
         try:
-            text = self._decode_json(
-                response, MAX_START_RESPONSE_BYTES, "Start"
-            )
-            grant = ExecutionRequest.model_validate_json(text)
-        except (WorkerProtocolError, ValidationError):
+            body = canonical_execution_body(response.body)
+            grant = ExecutionRequest.model_validate_json(body)
+        except ValueError:
             raise StartOutcomeUnknown() from None
 
         if not self._grant_matches(offer, grant):
@@ -463,7 +469,7 @@ class WorkerExecutionClient:
     def submit_result(self, result: ExecutionResponse) -> ResultReceipt:
         """Submit one frozen result exactly once and validate the receipt."""
 
-        frozen = self._freeze_result(result)
+        frozen = self.prepare_result(result)
 
         return self._submit_frozen_result(frozen)
 
@@ -488,7 +494,7 @@ class WorkerExecutionClient:
                 f"max_attempts must be an integer between 1 and {MAX_RESULT_RETRY_ATTEMPTS}"
             )
 
-        frozen = self._freeze_result(result)
+        frozen = self.prepare_result(result)
 
         last_error: WorkerError | None = None
 
@@ -631,10 +637,10 @@ class WorkerExecutionClient:
             and wire_offer.expires_at == offer.expires_at
         )
 
-    def _freeze_result(
+    def prepare_result(
         self, result: ExecutionResponse
     ) -> ExecutionResponse:
-        """Return an independent, wire-validated snapshot of one result.
+        """Prepare an independent, wire-validated result without making a request.
 
         The snapshot is validated against the same JSON-safety, size, nesting,
         and diagnostic limits enforced by the Controller. Validation failures
@@ -643,7 +649,7 @@ class WorkerExecutionClient:
 
         if not isinstance(result, ExecutionResponse):
             raise TypeError(
-                "submit_result() requires an ExecutionResponse"
+                "Result preparation requires an ExecutionResponse"
             )
 
         try:

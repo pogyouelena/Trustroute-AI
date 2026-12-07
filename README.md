@@ -74,9 +74,54 @@ if offer is not None:
 
 - `request_challenge(purpose)` requests and validates one nonce for `worker_poll`, `worker_start`, or `worker_result`. Holding a nonce is not an execution grant.
 - `poll()` is read-only, returns a strict `PollOffer`, and returns `None` for HTTP `204`. It never calls Start.
-- `start(offer)` validates the complete grant (task, attempt, epoch, Worker, expiry, and the `ExecutionRequest` payload) before returning it. Start is never retried. If the request was sent but the response was lost, timed out, or could not be fully validated, the client raises `StartOutcomeUnknown`: the Controller may have committed a grant, so callers must not resend Start or execute a payload that was not completely received and verified.
+- `start(offer)` validates the grant's task, attempt, epoch, Worker, expiry, and bounded JSON payload before returning it. A 5xx from the Start POST, a lost response, or an invalid grant raises `StartOutcomeUnknown`. The Controller may already have committed the grant. The `before_send` hook can prevent the POST after the challenge completes if the Worker is stopping or awaiting heartbeat verification.
 - `submit_result(result)` freezes an independent snapshot, validates it against the wire limits, submits once with a fresh challenge, and validates the receipt. `submit_result_with_retry(result, max_attempts=3)` (maximum 5) only retries idempotent cases such as `ResultOutcomeUnknown`, rate limiting, and service unavailability. Every attempt uses a fresh `worker_result` challenge for the identical frozen result; `409` conflicts and other definitive rejections are never retried.
 - A receipt is the Controller's acceptance acknowledgement, not proof that the computation was correct. The client verifies `task_id`, `attempt_id`, `worker_id`, `controller_epoch`, `status`, `task_version`, `result_digest` (against `ExecutionResponse.result_digest()`), and `accepted_at`. A mismatched receipt raises `ReceiptValidationError` and must not be treated as confirmation that the result was accepted.
 - Failures are classified as transport errors (`WorkerConnectTimeout`/`WorkerConnectError` before the request is sent, `WorkerReadTimeout`/`WorkerRequestSendError` after it), authentication, authorization, attempt-not-found, attempt-expired, conflict, request-rejected, rate-limited, service-unavailable, protocol, and receipt-validation errors. HTTP `401` is reported as a credential or registration configuration problem rather than merged with other failures.
 - `HttpTransport` requires HTTPS for remote Controllers, permits plain HTTP only for loopback, keeps certificate and hostname verification enabled (no option disables it), never follows redirects, separates connect and read timeouts, preserves every HTTP status, and bounds response bodies to 1 MiB by default. Its `post()` method retains the original registration/heartbeat contract.
-- Current limitations: this stage provides no execution loop, background consumer, GPU/CUDA executor, result persistence queue, or multi-Controller coordination. Those belong to later stages.
+
+## Standalone Worker execution loop
+
+The existing `python -m worker.agent` entry point remains registration and heartbeat only. To enable execution, pass an explicit `Executor` and an execution transport to `WorkerAgent`, then call `run_forever()`. With the built-in `HttpTransport`, registration, heartbeat, and execution can share a transport configured once at startup. Each request owns and closes its own connection. Custom shared transports must support concurrent requests.
+
+```python
+from backend.models.task import TaskType
+from backend.monitoring.resource_monitor import ResourceMonitor
+from worker.agent import WorkerAgent
+from worker.config import load_worker_config
+from worker.executor import ExecutionError, ExecutionOutcome, HandlerExecutor
+from worker.transport import HttpTransport
+
+
+def count_items(grant):
+    payload = grant.request.payload
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        raise ExecutionError("invalid input")
+    return ExecutionOutcome(success=True, output={"count": len(payload["items"])})
+
+
+config = load_worker_config()
+transport = HttpTransport(config.controller_url, timeout=config.http_timeout)
+monitor = ResourceMonitor(gpu_index=config.gpu_index)
+agent = WorkerAgent(
+    config.identity, config.secret, transport.post, monitor.get_all_metrics,
+    interval=config.heartbeat_interval,
+    executor=HandlerExecutor({TaskType.CLASSIFICATION: count_items}),
+    execution_transport=transport,
+)
+agent.run_forever()
+```
+
+The example is a deterministic test computation. Register only local handlers that the Worker can actually run. A handler receives an authorized `ExecutionRequest` and returns `ExecutionOutcome`. The loop binds the result to the grant and measures latency with a monotonic clock. Unsupported tasks, handler failures, and invalid or oversized output produce fixed failure codes. Execution status is local and does not change reported metrics, capabilities, trust, or Controller lifecycle state.
+
+The agent verifies registration and the first signed heartbeat before Poll. Heartbeats continue on their own thread while computation or Result submission blocks. A transient heartbeat failure pauses new Poll and Start operations while the agent reconnects. Fatal heartbeat authentication, identity, or protocol errors stop execution, as does an execution `401` received before heartbeat detects a Controller restart.
+
+`WorkerExecutionConfig` provides programmatic settings. Defaults are a one-second idle Poll interval and exponential backoff from 0.5 to eight seconds. It permits three attempts in the first Result submission batch and two later recovery cycles with one attempt each. `WorkerExecutionLoop.run_once()` runs one iteration without waiting between cycles. `run()` applies interruptible Poll and recovery delays.
+
+The loop handles one grant or unresolved result at a time. It remembers granted or ambiguous attempts by Controller epoch and attempt ID. The default tracking limit is 4,096 entries. It stops at capacity instead of evicting an entry that could allow a duplicate. A known pre-send connection failure can be followed by a fresh Poll. An ambiguous Start cannot be resent for that attempt in the running process.
+
+If Result submission is unconfirmed, the Worker retains one independent, validated result snapshot in memory and never recomputes it. Every retry submits the same result with fresh authentication. A matching receipt clears the pending snapshot. Recovery exhaustion, conflict, missing or expired attempts, and invalid receipts stop the loop with a local reason and retain the snapshot. Those responses do not establish what happened to an earlier unconfirmed submission. Restart loses pending results and the attempt tracking set.
+
+`agent.request_stop()` and Ctrl+C in the managed agent interrupt waits and stop new Poll or Start operations. A Poll already sent can finish, and an offer received during shutdown is ignored. A Start challenge can finish without sending the Start POST. A Start already sent can return a verified grant, which the Worker processes before shutdown. An authorized computation can finish and submit its final bounded Result batch. Shutdown interrupts retry delays, allows an in-flight submission to finish, and preserves any unresolved pending result without starting a new recovery cycle. Heartbeat remains active through the normal drain, then both owned threads are joined. A fatal heartbeat identity failure prevents a newly returned grant from reaching the executor. An indefinitely blocked synchronous handler can delay shutdown indefinitely.
+
+Production GPU, CUDA, and LLM handlers are outside this stage. The Worker continues to require HTTPS for remote Controllers.

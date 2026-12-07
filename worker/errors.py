@@ -153,6 +153,14 @@ class WorkerServiceUnavailable(WorkerHTTPError):
 # ======================================
 
 
+class StartNotSent(WorkerError):
+    """The Worker stopped Start locally before transmitting the request."""
+
+    def __init__(self):
+
+        super().__init__("Start was stopped before sending")
+
+
 class StartOutcomeUnknown(WorkerTransportError):
     """A Start was transmitted but its authorization outcome is unverified.
 
