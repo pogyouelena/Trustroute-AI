@@ -1,18 +1,22 @@
-"""Worker execution authentication and offer lookup routes."""
+"""Worker execution authentication, offers, grants, and result submission."""
 
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import (
+    AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, WithJsonSchema, field_validator,
+)
 
 from backend.api.dependencies import get_execution_dispatcher
-from backend.models.execution import ExecutionRequest
+from backend.models.execution import ExecutionRequest, ExecutionResponse, ResultReceipt
 from backend.models.execution_wire import ExecutionWireError
-from backend.security.execution_body import canonical_execution_body
+from backend.security.execution_body import (
+    MAX_EXECUTION_BODY_BYTES, ExecutionBodyTooLarge, canonical_execution_body,
+)
 from backend.security.identity import ChallengeCapacityExceeded
-from backend.services.attempt_registry import AttemptConflict, AttemptExpired, AttemptNotFound
+from backend.services.attempt_registry import AttemptConflict, AttemptExpired, AttemptNotFound, ResultConflict
 from backend.services.execution import ExecutionDenied, ExecutionDispatcher
 from backend.tasks.registry import TaskExecutionOwned, TaskNotFound, TaskVersionConflict
 from backend.tasks.state_machine import InvalidTaskTransition
@@ -64,6 +68,20 @@ class WorkerStartRequest(WorkerPollRequest):
     task_id: Annotated[str, Field(strict=True, min_length=1, max_length=256)]
     attempt_id: Annotated[UUID, Field(strict=True)]
     controller_epoch: Annotated[UUID, Field(strict=True)]
+
+
+class WorkerResultRequest(WorkerStartRequest, ExecutionResponse):
+    # The inline OpenAPI body schema needs no reference to a local JsonValue definition.
+    output: Annotated[JsonValue, WithJsonSchema({})] = Field(default=None, repr=False)
+    error_message: Annotated[str, Field(strict=True, max_length=1024)] | None = Field(default=None, repr=False)
+
+    @field_validator("error_code", mode="before")
+    @classmethod
+    def bound_error_code(cls, value: object) -> object:
+        # Enforce the wire limit before ExecutionResponse trims the diagnostic code.
+        if isinstance(value, str) and len(value) > 100:
+            raise ValueError("Worker result error code is too long")
+        return value
 
 
 async def _read_worker_body(request: Request, *, limit: int, size_error: str) -> bytes:
@@ -287,3 +305,72 @@ async def start_worker_execution(request: Request) -> Response:
     except Exception:
         raise HTTPException(status_code=500, detail="Unable to start Worker execution", headers=headers) from None
     return Response(content=grant, media_type="application/json", headers=headers)
+
+
+_RESULT_SIZE_ERROR = "Worker Result request body is too large"
+
+
+def _submit_worker_result(request: Request, body: bytes) -> ResultReceipt:
+    try:
+        payload = WorkerResultRequest.model_validate_json(canonical_execution_body(body))
+    except ExecutionBodyTooLarge:
+        raise HTTPException(status_code=413, detail=_RESULT_SIZE_ERROR) from None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid Worker Result request") from None
+
+    worker_id = _authenticate_worker(request, payload, body, purpose="worker_result")
+    dispatcher = get_execution_dispatcher(request)
+    result = ExecutionResponse.model_validate(payload.model_dump(exclude={"node_id", "nonce", "signature"}))
+    try:
+        return dispatcher.submit_result(worker_id, result)
+    except (AttemptNotFound, TaskNotFound):
+        raise HTTPException(status_code=404, detail="Execution attempt not found") from None
+    except AttemptExpired:
+        raise HTTPException(status_code=410, detail="Execution attempt expired") from None
+    except (AttemptConflict, ResultConflict, TaskExecutionOwned, TaskVersionConflict, InvalidTaskTransition):
+        raise HTTPException(status_code=409, detail="Execution result conflicts with the attempt") from None
+    except ExecutionDenied as error:
+        if error.reason_code in {"task_mismatch", "worker_mismatch"}:
+            raise HTTPException(status_code=404, detail="Execution attempt not found") from None
+        if error.reason_code in {"controller_epoch_mismatch", "attempt_not_running", "selection_mismatch"}:
+            raise HTTPException(status_code=409, detail="Execution result conflicts with the attempt") from None
+        raise HTTPException(status_code=500, detail="Unable to accept Worker result") from None
+    except Exception:
+        raise HTTPException(status_code=500, detail="Unable to accept Worker result") from None
+
+
+@router.post(
+    "/result",
+    response_model=ResultReceipt,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": WorkerResultRequest.model_json_schema()}},
+        },
+    },
+    responses={
+        200: {"headers": {"Cache-Control": {"schema": {"type": "string", "enum": ["no-store"]}}}},
+        401: {"description": "Authentication failed"},
+        404: {"description": "Execution attempt not found"},
+        409: {"description": "Execution result conflicts with the attempt"},
+        410: {"description": "Execution attempt expired"},
+        413: {"description": "Request body too large"},
+        422: {"description": "Invalid Worker Result request"},
+        500: {"description": "Result acceptance failed"},
+        503: {"description": "Worker Result service unavailable"},
+    },
+)
+async def submit_worker_result(request: Request) -> Response:
+    headers = {"Cache-Control": "no-store"}
+    try:
+        body = await _read_worker_body(request, limit=MAX_EXECUTION_BODY_BYTES, size_error=_RESULT_SIZE_ERROR)
+        receipt = await run_in_threadpool(_submit_worker_result, request, body)
+        content = ResultReceipt.model_validate(receipt).model_dump_json()
+    except HTTPException as error:
+        raise HTTPException(
+            status_code=error.status_code, detail=error.detail,
+            headers={**(error.headers or {}), **headers},
+        ) from None
+    except Exception:
+        raise HTTPException(status_code=500, detail="Unable to accept Worker result", headers=headers) from None
+    return Response(content=content, media_type="application/json", headers=headers)

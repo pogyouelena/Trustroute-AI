@@ -12,6 +12,10 @@ _INVALID_BODY = "Invalid Worker execution request body"
 _BODY_TOO_LARGE = "Worker execution request body exceeds the size limit"
 
 
+class ExecutionBodyTooLarge(ValueError):
+    """A raw or canonical execution body exceeds the byte limit."""
+
+
 def _object_from_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
@@ -27,7 +31,7 @@ def _reject_nonfinite(_literal: str) -> None:
 
 def _decode_body(body: bytes) -> object:
     if len(body) > MAX_EXECUTION_BODY_BYTES:
-        raise ValueError(_BODY_TOO_LARGE)
+        raise ExecutionBodyTooLarge(_BODY_TOO_LARGE)
 
     try:
         return json.loads(
@@ -49,7 +53,7 @@ def _snapshot_body(body: dict[str, object]) -> object:
         nonlocal remaining
         remaining -= minimum_bytes
         if remaining < 0:
-            raise ValueError(_BODY_TOO_LARGE)
+            raise ExecutionBodyTooLarge(_BODY_TOO_LARGE)
 
     def visit(value: object, depth: int) -> object:
         kind = type(value)
@@ -113,7 +117,7 @@ def canonical_execution_body(body: dict[str, object] | bytes) -> bytes:
         pass
     else:
         if too_large:
-            raise ValueError(_BODY_TOO_LARGE)
+            raise ExecutionBodyTooLarge(_BODY_TOO_LARGE)
         return bytes(result)
 
     raise ValueError(_INVALID_BODY)

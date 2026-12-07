@@ -21,3 +21,28 @@ Start request bodies are limited to 4,096 bytes. The complete serialized grant m
 Start returns `401` for authentication failures, `403` for authorization denials, `404` for missing or foreign attempts, `409` for a stale epoch or invalid lifecycle transition, and `410` for expired owned attempts. It returns `413` for oversized requests, `422` for invalid JSON or fields, `500` for wire preparation or internal failures, and `503` when an application service is unavailable. Errors omit payloads, proofs, and internal diagnostics.
 
 Start grants are single-use. Replaying the same nonce yields `401`, and a second Start with a fresh nonce yields `409` while the granted attempt is active. The Controller can commit a grant even when the Worker never receives the response. HTTP delivery provides no exactly-once execution guarantee. The Controller does not automatically issue another grant or requeue the task after a lost response.
+
+## Submit a Worker result
+
+After an authorized Start, request a fresh `worker_result` nonce and submit to `POST /api/v1/worker/result`. The request requires `node_id`, `nonce`, `signature`, `task_id`, `attempt_id`, `controller_epoch`, and a JSON boolean `success`. Use the assignment identifiers from the Start grant. `output`, `latency_ms`, `error_code`, and `error_message` are optional subject to the result rules. Latency must be finite and nonnegative. The limits are 100 characters for `error_code` before trimming and 1,024 characters for `error_message`.
+
+For a successful computation, the result fields can be `{"success":true,"output":{"prediction":"positive"},"latency_ms":125.5}`. A computation failure requires an `error_code`, and output must be omitted or `null`. For example, send `{"success":false,"output":null,"error_code":"inference_failed","error_message":"Worker computation failed"}`. Add the identifiers and proof fields to either example. A successful result cannot include non-null error diagnostics.
+
+Call `execution_body_digest()` with every supplied field before adding the top-level `signature`. Then call `create_signature()` with the Worker ID, fresh nonce, Worker secret, purpose `worker_result`, and that digest. Attach the resulting signature and send the JSON. Nested fields named `signature` are ordinary signed data. The complete streamed request and its canonical JSON must each fit within 1 MiB, including the authentication envelope. JSON allows at most 32 levels of objects or arrays, counting the root object. Duplicate keys, invalid Unicode, and non-finite numbers are rejected.
+
+HTTP `200` means the Controller accepted the result. The `ResultReceipt` contains `task_id`, `attempt_id`, `worker_id`, `controller_epoch`, `status` (`completed` or `failed`), `task_version`, `result_digest`, and UTC `accepted_at`. Response bodies omit Worker output and diagnostics. Result responses carry `Cache-Control: no-store`. A receipt with status `failed` reports an authenticated computation failure. An HTTP `401` reports an authentication failure.
+
+| HTTP status | Result submission outcome |
+|---|---|
+| `200` | New result accepted or original receipt returned |
+| `401` | Authentication failed, including nonce replay |
+| `404` | Attempt missing or assignment does not match |
+| `409` | Stale controller epoch, invalid lifecycle, or conflicting result |
+| `410` | First result arrived at or after the owned attempt's deadline |
+| `413` | Raw or canonical body exceeded 1 MiB |
+| `422` | Invalid JSON or request fields |
+| `500` / `503` | Internal failure or shared service unavailable |
+
+An identical accepted result retried with a fresh valid proof returns its original receipt, even after the attempt deadline. A conflicting result returns `409` and preserves the first result. A Worker may submit a result from an active grant after its node goes offline or its trust is revoked. Revocation still blocks new grants.
+
+Receipts and accepted results are held in the Controller process and are lost on restart. Use HTTPS for remote Workers. HMAC authenticates the sender and signed content, and the receipt digest identifies the accepted result. Neither provides independent evidence that the Worker performed the computation correctly.

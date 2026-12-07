@@ -58,7 +58,7 @@ def test_worker_route_openapi_describes_bounded_challenge(client):
     schema = response.json()
     paths = schema["paths"]
     assert {path for path in paths if path.startswith("/api/v1/worker/")} == {
-        CHALLENGE_PATH, "/api/v1/worker/poll", "/api/v1/worker/start",
+        CHALLENGE_PATH, "/api/v1/worker/poll", "/api/v1/worker/start", "/api/v1/worker/result",
     }
     for path in ("/api/v1/nodes", "/api/v1/nodes/challenge", "/api/v1/runtime/challenge",
                  "/api/v1/runtime/heartbeat", "/api/trust/nodes", "/health"):
