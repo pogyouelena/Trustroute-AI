@@ -43,6 +43,7 @@ class AttemptRegistry:
         self._lock = RLock()
         self._attempts: dict[UUID, ExecutionAttempt] = {}
         self._active_attempt_ids: dict[UUID, None] = {}
+        self._offered_by_worker: dict[str, dict[UUID, None]] = {}
         self._latest_by_task: dict[str, UUID] = {}
         self._receipts: dict[UUID, ResultReceipt] = {}
 
@@ -72,6 +73,14 @@ class AttemptRegistry:
         with self._lock:
             receipt = self._receipts.get(attempt_id)
             return receipt.model_copy(deep=True) if receipt is not None else None
+
+    def list_offers_for_worker(self, worker_id: str) -> list[ExecutionAttempt]:
+        """Return detached OFFERED candidates in publication order for one worker."""
+        with self._lock:
+            offer_ids = self._offered_by_worker.get(worker_id)
+            if offer_ids is None:
+                return []
+            return [self._attempts[attempt_id].model_copy(deep=True) for attempt_id in offer_ids]
 
     def create_attempt(
         self,
@@ -201,6 +210,13 @@ class AttemptRegistry:
             self._active_attempt_ids[attempt.attempt_id] = None
         else:
             self._active_attempt_ids.pop(attempt.attempt_id, None)
+
+        if attempt.status is AttemptStatus.OFFERED:
+            self._offered_by_worker.setdefault(attempt.worker_id, {})[attempt.attempt_id] = None
+        elif (offer_ids := self._offered_by_worker.get(attempt.worker_id)) is not None:
+            offer_ids.pop(attempt.attempt_id, None)
+            if not offer_ids:
+                del self._offered_by_worker[attempt.worker_id]
         return snapshot
 
 

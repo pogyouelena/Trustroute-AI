@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from backend.models.execution import AttemptStatus, ExecutionResponse, ResultReceipt
+from backend.models.execution import AttemptStatus, ExecutionOffer, ExecutionResponse, ResultReceipt
 from backend.models.identity import NodeIdentity, NodeType
 from backend.models.runtime_state import ResourceSnapshot
 from backend.models.task import TaskRequest, TaskStatus, TaskType
@@ -15,6 +15,8 @@ from backend.nodes.registry import NodeRegistry
 from backend.scheduler.engine import SchedulerEngine
 from backend.scheduler.router import SchedulerRouter
 from backend.scheduler.scorer import SchedulerScorer
+from backend.security.execution_body import execution_body_digest
+from backend.security.identity import IdentityAuthenticator, create_signature, generate_node_secret
 from backend.services.attempt_registry import (
     AttemptExpired,
     AttemptNotFound,
@@ -22,12 +24,13 @@ from backend.services.attempt_registry import (
     ResultConflict,
 )
 from backend.services.execution import ExecutionDenied, ExecutionDispatcher
-from backend.tasks.registry import TaskExecutionOwned, TaskRegistry, TaskVersionConflict
+from backend.tasks.registry import TaskExecutionOwned, TaskNotFound, TaskRegistry, TaskVersionConflict
 from backend.tasks.service import TaskService
 from backend.tasks.task_queue import TaskQueue
 
 
 WORKER_ID = "worker-primary"
+SECOND_WORKER_ID = "worker-secondary"
 ATTEMPT_TTL = timedelta(minutes=5)
 CONCURRENCY_TIMEOUT = 5
 
@@ -50,14 +53,17 @@ class ExecutionHarness:
     clock: Clock
     registry: TaskRegistry
 
-    def register_worker(self, worker_id=WORKER_ID, *, approved=True, online=True, cpu_usage=12):
+    def register_worker(
+        self, worker_id=WORKER_ID, *, approved=True, online=True, cpu_usage=12,
+        capability="classification",
+    ):
         node = self.nodes.register(
             NodeIdentity(
                 node_id=worker_id,
                 name="Test Worker",
                 node_type=NodeType.EDGE_WORKER,
                 endpoint="http://127.0.0.1:9001",
-                capabilities=["classification"],
+                capabilities=[capability],
             )
         )
         if approved:
@@ -81,12 +87,12 @@ class ExecutionHarness:
             )
         return node
 
-    def enqueue(self):
+    def enqueue(self, *, capability="classification"):
         return self.tasks.submit_task(
             TaskRequest(
                 task_type=TaskType.CLASSIFICATION,
                 data_class=DataClassification.INTERNAL,
-                required_capabilities=["classification"],
+                required_capabilities=[capability],
                 payload={"items": ["sample"]},
             )
         )
@@ -891,3 +897,241 @@ def test_start_checks_deadlines_after_waiting_for_trust_lock(harness, monkeypatc
         assert snapshot.task.status is TaskStatus.FAILED
         assert snapshot.task.error_code == "execution_timeout"
         assert snapshot.attempt.status is AttemptStatus.EXPIRED
+
+
+def schedule_poll_offer(harness, *, capability="classification"):
+    queued = harness.enqueue(capability=capability)
+    scheduled = harness.dispatcher.schedule_next()
+    assert scheduled.task_id == queued.task_id
+    assert scheduled.status is TaskStatus.SCHEDULED
+    offer = harness.dispatcher.get_offer(queued.task_id)
+    assert offer is not None
+    return offer
+
+
+@pytest.fixture
+def separate_worker_offers(harness):
+    harness.register_worker()
+    harness.register_worker(SECOND_WORKER_ID, capability="embedding")
+    return schedule_poll_offer(harness), schedule_poll_offer(harness, capability="embedding")
+
+
+def test_offer_lookup_is_scoped_to_worker(harness, separate_worker_offers):
+    first, second = separate_worker_offers
+    assert first.worker_id == WORKER_ID
+    assert second.worker_id == SECOND_WORKER_ID
+    assert first.task_id != second.task_id
+
+    assert harness.dispatcher.get_offer_for_worker(WORKER_ID) == first
+    assert harness.dispatcher.get_offer_for_worker(SECOND_WORKER_ID) == second
+
+
+def test_offer_lookup_uses_verified_subject_instead_of_body_field(harness, separate_worker_offers):
+    first, second = separate_worker_offers
+    first_secret, second_secret = generate_node_secret(), generate_node_secret()
+    authenticator = IdentityAuthenticator({WORKER_ID: first_secret, SECOND_WORKER_ID: second_secret})
+    body = {"worker_id": SECOND_WORKER_ID, "task_id": second.task_id}
+    challenge = authenticator.issue_challenge(WORKER_ID, purpose="worker_poll")
+    proof = create_signature(
+        WORKER_ID, challenge.nonce, first_secret,
+        purpose="worker_poll", payload_digest=execution_body_digest(body),
+    )
+
+    assert authenticator.verify_execution(
+        SECOND_WORKER_ID, challenge.nonce, proof, purpose="worker_poll", body=body,
+    ) is None
+    subject = authenticator.verify_execution(
+        WORKER_ID, challenge.nonce, proof, purpose="worker_poll", body=body,
+    )
+    assert subject == WORKER_ID
+    assert harness.dispatcher.get_offer_for_worker(subject) == first
+
+
+@pytest.mark.parametrize(
+    "worker_id",
+    ["worker-unknown", "", "ab", "worker/secondary", "a" * 65, None, []],
+    ids=["unknown", "empty", "short", "invalid-character", "long", "null", "list"],
+)
+def test_offer_lookup_returns_none_for_unknown_or_invalid_worker(harness, worker_id):
+    harness.scheduled_offer()
+    assert harness.dispatcher.get_offer_for_worker(worker_id) is None
+
+
+def test_registered_worker_without_offer_cannot_see_other_workers_offer(harness):
+    harness.scheduled_offer()
+    harness.register_worker(SECOND_WORKER_ID)
+    assert harness.dispatcher.get_offer_for_worker(SECOND_WORKER_ID) is None
+
+
+def test_repeated_offer_lookup_preserves_records_and_queue(harness, monkeypatch):
+    scheduled, offer = harness.scheduled_offer()
+    queued = harness.enqueue()
+    queue = harness.tasks._queue
+    queue_before = queue.snapshot()
+    attempt_before = harness.attempts.get_attempt(offer.attempt_id)
+
+    def mutation(*args, **kwargs):
+        pytest.fail("Offer lookup must not perform a lifecycle or queue operation")
+
+    monkeypatch.setattr(harness.dispatcher, "schedule_next", mutation)
+    monkeypatch.setattr(harness.tasks, "claim_next_task", mutation)
+    monkeypatch.setattr(harness.attempts, "create_attempt", mutation)
+    for operation in ("dequeue", "enqueue", "remove"):
+        monkeypatch.setattr(queue, operation, mutation)
+
+    first = harness.dispatcher.get_offer_for_worker(WORKER_ID)
+    second = harness.dispatcher.get_offer_for_worker(WORKER_ID)
+
+    assert isinstance(first, ExecutionOffer)
+    assert first == second == offer
+    assert set(first.model_dump()) == {
+        "attempt_id", "task_id", "worker_id", "controller_epoch", "selected_trust_version", "expires_at",
+    }
+    assert harness.tasks.get_task(scheduled.task_id) == scheduled
+    assert harness.attempts.get_attempt(offer.attempt_id) == attempt_before
+    assert harness.tasks.get_task(queued.task_id) == queued
+    assert queue.snapshot() == queue_before
+
+
+def test_offer_lookup_selects_first_eligible_publication_without_expiring_others(harness):
+    harness.register_worker()
+    first = schedule_poll_offer(harness)
+    harness.clock.now += timedelta(seconds=1)
+    second = schedule_poll_offer(harness)
+
+    assert harness.dispatcher.get_offer_for_worker(WORKER_ID) == first
+
+    harness.clock.now = first.expires_at
+    assert harness.dispatcher.get_offer_for_worker(WORKER_ID) == second
+    harness.clock.now = second.expires_at
+    assert harness.dispatcher.get_offer_for_worker(WORKER_ID) is None
+
+    for offer in (first, second):
+        assert harness.attempts.get_attempt(offer.attempt_id).status is AttemptStatus.OFFERED
+        assert harness.tasks.get_task(offer.task_id).status is TaskStatus.SCHEDULED
+
+
+def test_offer_lookup_rechecks_revocation(harness):
+    scheduled, offer = harness.scheduled_offer()
+    revoke_selected_worker(harness, offer)
+
+    assert harness.dispatcher.get_offer_for_worker(WORKER_ID) is None
+    assert harness.tasks.get_task(offer.task_id) == scheduled
+    assert harness.attempts.get_attempt(offer.attempt_id).status is AttemptStatus.OFFERED
+
+
+def test_offer_lookup_rechecks_trust_expiry(harness):
+    node = harness.register_worker()
+    harness.clock.now = node.trust.expires_at - timedelta(seconds=1)
+    offer = schedule_poll_offer(harness)
+    harness.clock.now = node.trust.expires_at
+
+    assert harness.clock.now < offer.expires_at
+    assert harness.dispatcher.get_offer_for_worker(WORKER_ID) is None
+    assert harness.attempts.get_attempt(offer.attempt_id).status is AttemptStatus.OFFERED
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"version": 50}, {"allowed_data_classes": [DataClassification.PUBLIC]}],
+    ids=["trust-version", "data-class"],
+)
+def test_offer_lookup_rechecks_live_trust_binding(harness, monkeypatch, changes):
+    scheduled, offer = harness.scheduled_offer()
+    current_snapshot = harness.nodes.get_live_snapshot
+
+    def changed_trust(worker_id):
+        node = current_snapshot(worker_id)
+        for name, value in changes.items():
+            setattr(node.trust, name, value)
+        return node
+
+    monkeypatch.setattr(harness.nodes, "get_live_snapshot", changed_trust)
+
+    assert harness.dispatcher.get_offer_for_worker(WORKER_ID) is None
+    assert harness.tasks.get_task(offer.task_id) == scheduled
+
+
+def test_offer_lookup_reflects_missing_heartbeat_without_publishing_runtime(harness, monkeypatch):
+    scheduled, offer = harness.scheduled_offer()
+    stored_node = harness.nodes.get(WORKER_ID, refresh_runtime=False)
+    monkeypatch.setattr(harness.nodes, "_clock", lambda: 15.0)
+
+    assert harness.dispatcher.get_offer_for_worker(WORKER_ID) is None
+    assert harness.nodes.get(WORKER_ID, refresh_runtime=False) == stored_node
+    assert harness.tasks.get_task(offer.task_id) == scheduled
+    assert harness.attempts.get_attempt(offer.attempt_id).status is AttemptStatus.OFFERED
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"selected_node_id": SECOND_WORKER_ID},
+        {"selected_trust_version": 50},
+        {"status": TaskStatus.CANCELLED},
+        None,
+    ],
+    ids=["task-worker", "task-trust-version", "task-status", "missing-task"],
+)
+def test_offer_lookup_ignores_stale_task_attempt_relationship(harness, monkeypatch, changes):
+    scheduled, offer = harness.scheduled_offer()
+
+    def stale_task(task_id):
+        assert task_id == scheduled.task_id
+        if changes is None:
+            raise TaskNotFound(task_id)
+        return scheduled.with_updates(**changes)
+
+    monkeypatch.setattr(harness.tasks, "get_task", stale_task)
+
+    assert harness.dispatcher.get_offer_for_worker(WORKER_ID) is None
+    assert harness.attempts.get_attempt(offer.attempt_id).status is AttemptStatus.OFFERED
+
+
+@pytest.mark.parametrize(
+    ("transition", "task_status", "attempt_status"),
+    [
+        ("start", TaskStatus.RUNNING, AttemptStatus.RUNNING),
+        ("cancel", TaskStatus.CANCELLED, AttemptStatus.CANCELLED),
+        ("expire", TaskStatus.FAILED, AttemptStatus.EXPIRED),
+    ],
+)
+def test_contending_offer_lookup_waits_for_attempt_and_index_publication(
+    harness, monkeypatch, transition, task_status, attempt_status,
+):
+    scheduled, offer = harness.scheduled_offer()
+
+    def change_attempt():
+        if transition == "start":
+            return start(harness, offer)
+        if transition == "cancel":
+            return harness.dispatcher.cancel(scheduled.task_id, scheduled.task_version)
+        return harness.dispatcher.expire_attempts()
+
+    if transition == "expire":
+        harness.clock.now = offer.expires_at
+
+    changed, polled = ordered_execution_race(
+        harness, monkeypatch, task_status, change_attempt,
+        lambda: harness.dispatcher.get_offer_for_worker(WORKER_ID),
+    )
+    changed.result(timeout=CONCURRENCY_TIMEOUT)
+    assert polled.result(timeout=CONCURRENCY_TIMEOUT) is None
+
+    snapshot = harness.dispatcher.get_execution_snapshot(offer.task_id)
+    assert snapshot.task.status is task_status
+    assert snapshot.task.task_version == scheduled.task_version + 1
+    assert snapshot.attempt.status is attempt_status
+    assert harness.attempts.list_offers_for_worker(WORKER_ID) == []
+
+
+def test_concurrent_worker_lookups_return_only_existing_offer(harness):
+    scheduled, offer = harness.scheduled_offer()
+    attempt_before = harness.attempts.get_attempt(offer.attempt_id)
+
+    def poll():
+        return harness.dispatcher.get_offer_for_worker(WORKER_ID)
+
+    assert race(poll, poll, poll, poll) == [offer] * 4
+    assert harness.tasks.get_task(offer.task_id) == scheduled
+    assert harness.attempts.list_offers_for_worker(WORKER_ID) == [attempt_before]

@@ -235,27 +235,14 @@ class NodeRegistry:
                 node.trust = updated_trust
                 return snapshot
 
-    def _refresh_runtime(self, node_id: str):
-
-        node = self._nodes.get(node_id)
-
-        if node is None:
-            return
-
+    def _heartbeat_timed_out(self, node_id: str) -> bool:
         last_seen = self._heartbeat_times.get(node_id)
+        return last_seen is not None and self._clock() - last_seen >= self._heartbeat_timeout
 
-        if last_seen is None:
-            return
-
-        elapsed = self._clock() - last_seen
-
-        if elapsed >= self._heartbeat_timeout:
-
-            node.runtime = (
-                self._runtime_manager.mark_offline(
-                    node.runtime
-                )
-            )
+    def _refresh_runtime(self, node_id: str):
+        node = self._nodes.get(node_id)
+        if node is not None and self._heartbeat_timed_out(node_id):
+            node.runtime = self._runtime_manager.mark_offline(node.runtime)
 
     def update_runtime(
         self,
@@ -302,6 +289,19 @@ class NodeRegistry:
                 return None
 
             return node.model_copy(deep=True)
+
+    def get_live_snapshot(self, node_id: str) -> ComputeNode | None:
+        """Read a detached snapshot with heartbeat expiry applied only to the copy."""
+        with self._lock:
+            node = self._nodes.get(node_id)
+            if node is None:
+                return None
+            snapshot = node.model_copy(deep=True)
+            heartbeat_timed_out = self._heartbeat_timed_out(node_id)
+
+        if heartbeat_timed_out:
+            snapshot.runtime = self._runtime_manager.mark_offline(snapshot.runtime)
+        return snapshot
 
     def list_nodes(self, *, refresh_runtime: bool = True) -> list[ComputeNode]:
 

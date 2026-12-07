@@ -240,6 +240,21 @@ def test_expiration_index_tracks_offered_and_running_in_publication_order():
     assert registry.list_expired(DEADLINE) == [running, third]
 
 
+def test_worker_offer_index_returns_detached_attempts_in_publication_order():
+    registry = AttemptRegistry()
+    first = registry.create_attempt(make_attempt(registry, task_id="task-z"))
+    other = registry.create_attempt(make_attempt(registry, task_id="task-b", worker_id="worker-b"))
+    last = registry.create_attempt(make_attempt(registry, task_id="task-a"))
+
+    offers = registry.list_offers_for_worker("worker-a")
+    assert offers == [first, last]
+    assert offers[0] is not registry.list_offers_for_worker("worker-a")[0]
+    assert registry.list_offers_for_worker("worker-b") == [other]
+    assert registry.list_offers_for_worker("missing-worker") == []
+    offers.clear()
+    assert registry.list_offers_for_worker("worker-a") == [first, last]
+
+
 @pytest.mark.parametrize("status", [TaskStatus.COMPLETED, TaskStatus.FAILED])
 def test_terminal_result_leaves_expiration_index_and_retains_receipt(status):
     registry = AttemptRegistry()
@@ -252,6 +267,23 @@ def test_terminal_result_leaves_expiration_index_and_retains_receipt(status):
     assert registry.list_expired(DEADLINE) == []
     assert registry.get_attempt(running.attempt_id).status == AttemptStatus(status.value)
     assert registry.get_receipt(running.attempt_id) == receipt
+
+
+@pytest.mark.parametrize("status", [TaskStatus.COMPLETED, TaskStatus.FAILED])
+def test_start_retires_only_its_offer_and_terminal_result_keeps_history(status):
+    registry = AttemptRegistry()
+    offered = registry.create_attempt(make_attempt(registry))
+    other = registry.create_attempt(make_attempt(registry, task_id="task-b"))
+
+    running = registry.start_attempt(offered.attempt_id, STARTED)
+    assert registry.list_offers_for_worker(offered.worker_id) == [other]
+    assert registry.get_attempt(offered.attempt_id) == running
+
+    receipt = make_receipt(running, status=status)
+    registry.finalize_result(receipt)
+    assert registry.list_offers_for_worker(offered.worker_id) == [other]
+    assert registry.get_attempt(offered.attempt_id).status == AttemptStatus(status.value)
+    assert registry.get_receipt(offered.attempt_id) == receipt
 
 
 @pytest.mark.parametrize(
@@ -267,6 +299,22 @@ def test_closed_attempt_leaves_expiration_index_and_retains_history(status, clos
     assert registry.list_expired(DEADLINE) == []
     assert registry.get_attempt(running.attempt_id) == closed
     assert registry.get_for_task(running.task_id) == closed
+
+
+@pytest.mark.parametrize(
+    ("status", "closed_at"),
+    [(AttemptStatus.CANCELLED, ACCEPTED), (AttemptStatus.EXPIRED, DEADLINE)],
+)
+def test_closing_last_offer_retires_worker_index_and_retains_attempt(status, closed_at):
+    registry = AttemptRegistry()
+    offered = registry.create_attempt(make_attempt(registry))
+
+    closed = registry.close_attempt(offered.attempt_id, status, closed_at)
+
+    assert registry.list_offers_for_worker(offered.worker_id) == []
+    assert offered.worker_id not in registry._offered_by_worker
+    assert registry.get_for_task(offered.task_id) == closed
+    assert registry.get_attempt(offered.attempt_id) == closed
 
 
 def test_finalization_publishes_the_receipt_once_and_rejects_conflicting_results():
@@ -324,12 +372,17 @@ def test_failed_task_commit_does_not_publish_attempt_or_result():
         registry.create_attempt(offered, commit=commit)
     assert registry.get_for_task(offered.task_id) is None
     assert registry.list_expired(DEADLINE) == []
+    assert registry.list_offers_for_worker(offered.worker_id) == []
+    assert offered.worker_id not in registry._offered_by_worker
 
     registry.create_attempt(offered)
     with pytest.raises(RuntimeError, match="simulated task conflict"):
         registry.start_attempt(offered.attempt_id, STARTED, commit=commit)
+    with pytest.raises(RuntimeError, match="simulated task conflict"):
+        registry.close_attempt(offered.attempt_id, AttemptStatus.CANCELLED, ACCEPTED, commit=commit)
     assert registry.get_attempt(offered.attempt_id) == offered
     assert registry.list_expired(DEADLINE) == [offered]
+    assert registry.list_offers_for_worker(offered.worker_id) == [offered]
 
     running = registry.start_attempt(offered.attempt_id, STARTED)
     with pytest.raises(RuntimeError, match="simulated task conflict"):
@@ -339,3 +392,4 @@ def test_failed_task_commit_does_not_publish_attempt_or_result():
     assert registry.get_attempt(offered.attempt_id) == running
     assert registry.get_receipt(offered.attempt_id) is None
     assert registry.list_expired(DEADLINE) == [running]
+    assert registry.list_offers_for_worker(offered.worker_id) == []

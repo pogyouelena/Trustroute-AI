@@ -209,6 +209,31 @@ def test_trust_and_runtime_updates_preserve_each_other(registry, approval):
     assert registry.get(NODE_ID) == busy
 
 
+def test_live_snapshot_reflects_heartbeat_timeout_without_publishing_it(approval):
+    now = [0.0]
+    registry = NodeRegistry(heartbeat_timeout=15.0, clock=lambda: now[0])
+    register_worker(registry, NODE_ID)
+    registry.approve_node(NODE_ID, **approval)
+    online = registry.update_runtime(NODE_ID, heartbeat(10))
+
+    now[0] = 14.0
+    assert registry.get_live_snapshot(NODE_ID) == online
+
+    now[0] = 15.0
+    snapshot = registry.get_live_snapshot(NODE_ID)
+    assert snapshot.runtime.status is RuntimeStatus.OFFLINE
+    assert snapshot.trust == online.trust
+
+    snapshot.trust.allowed_data_classes.clear()
+    snapshot.runtime.cpu_usage = 99
+    assert registry.get_live_snapshot(NODE_ID).runtime.status is RuntimeStatus.OFFLINE
+    assert registry.get(NODE_ID, refresh_runtime=False) == online
+
+
+def test_live_snapshot_returns_none_for_unknown_node(registry):
+    assert registry.get_live_snapshot("missing-worker") is None
+
+
 def test_same_version_concurrent_decisions_have_exactly_one_winner(registry, approval):
     start = Barrier(2, timeout=THREAD_TIMEOUT)
 

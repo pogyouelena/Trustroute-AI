@@ -1,5 +1,6 @@
 """In-process scheduling, start authorization, and result acceptance."""
 
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -31,11 +32,12 @@ from backend.services.attempt_registry import (
     ExecutionAttemptError,
     ResultConflict,
 )
-from backend.tasks.registry import TaskVersionConflict
+from backend.tasks.registry import TaskNotFound, TaskVersionConflict
 from backend.tasks.service import TaskService
 
 
 _ACTIVE_ATTEMPTS = frozenset({AttemptStatus.OFFERED, AttemptStatus.RUNNING})
+_WORKER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{2,63}")
 
 
 class ExecutionDenied(ExecutionAttemptError):
@@ -159,10 +161,54 @@ class ExecutionDispatcher:
                 or self._now() >= attempt.expires_at
             ):
                 return None
-            task = self._tasks.get_task(task_id)
-            if task.status is not TaskStatus.SCHEDULED or not self._selection_matches(task, attempt):
+            if self._scheduled_task_for_attempt(attempt) is None:
                 return None
             return ExecutionOffer.from_attempt(attempt)
+
+    def get_offer_for_worker(self, authenticated_worker_id: str) -> ExecutionOffer | None:
+        """Advertise the first eligible offer in publication order.
+
+        The caller supplies the identity returned by the authentication layer.
+        """
+        if (
+            not isinstance(authenticated_worker_id, str)
+            or not _WORKER_ID.fullmatch(authenticated_worker_id)
+        ):
+            return None
+
+        with self._attempts.coordination():
+            offers = self._attempts.list_offers_for_worker(authenticated_worker_id)
+            if not offers:
+                return None
+            node = self._nodes.get_live_snapshot(authenticated_worker_id)
+            if node is None or node.identity.node_id != authenticated_worker_id:
+                return None
+
+            for attempt in offers:
+                if (
+                    attempt.worker_id != authenticated_worker_id
+                    or attempt.status is not AttemptStatus.OFFERED
+                ):
+                    continue
+                try:
+                    task = self._scheduled_task_for_attempt(attempt)
+                except TaskNotFound:
+                    continue
+                now = self._now()
+                if task is None or now >= attempt.expires_at:
+                    continue
+                trust = evaluate_trust_eligibility(node, task.request, now=now)
+                if not trust.eligible or trust.trust_version != attempt.selected_trust_version:
+                    continue
+                if evaluate_runtime_eligibility(node, task.request).eligible:
+                    return ExecutionOffer.from_attempt(attempt)
+        return None
+
+    def _scheduled_task_for_attempt(self, attempt: ExecutionAttempt) -> TaskRecord | None:
+        task = self._tasks.get_task(attempt.task_id)
+        if task.status is TaskStatus.SCHEDULED and self._selection_matches(task, attempt):
+            return task
+        return None
 
     def start(self, task_id: str, attempt_id: UUID, worker_id: str) -> ExecutionRequest:
         """Issue one in-process grant to the selected, currently authorized Worker."""
