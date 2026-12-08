@@ -442,3 +442,50 @@ def test_submission_rejects_payload_beyond_classification_scan_limits(client):
     # No task record was created and no scheduling/dispatch work was triggered.
     assert client.app.state.task_service.list_tasks() == []
     assert client.app.state.execution_dispatcher.schedule_next() is None
+
+
+def test_embedding_submission_enables_gpu_capacity_reservation(client):
+    response = submit(client, {
+        "task_type": TaskType.EMBEDDING.value,
+        "payload": EMBEDDING_PAYLOAD,
+    })
+
+    assert response.status_code == 201
+    record = client.app.state.task_service.get_task(
+        response.json()["task_id"]
+    )
+
+    assert record.request.requires_gpu is True
+    assert record.request.min_gpu_memory_gb == 2.0
+
+
+def test_embedding_submission_cannot_lower_the_gpu_memory_floor(client):
+    response = submit(client, {
+        "task_type": TaskType.EMBEDDING.value,
+        "payload": EMBEDDING_PAYLOAD,
+        "requires_gpu": False,
+        "min_gpu_memory_gb": 0.5,
+    })
+
+    assert response.status_code == 201
+    record = client.app.state.task_service.get_task(
+        response.json()["task_id"]
+    )
+
+    assert record.request.requires_gpu is True
+    assert record.request.min_gpu_memory_gb == 2.0
+
+
+def test_embedding_submission_preserves_a_higher_gpu_memory_request(client):
+    response = submit(client, {
+        "task_type": TaskType.EMBEDDING.value,
+        "payload": EMBEDDING_PAYLOAD,
+        "min_gpu_memory_gb": 4.0,
+    })
+
+    assert response.status_code == 201
+    record = client.app.state.task_service.get_task(
+        response.json()["task_id"]
+    )
+
+    assert record.request.min_gpu_memory_gb == 4.0

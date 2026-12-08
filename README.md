@@ -651,6 +651,7 @@ Submission rules:
 - `task_type` must be `classification`, `embedding`, or `llm_inference` (`agent_tool` is rejected in this MVP).
 - `payload` must be a JSON object, at most 64 KiB; the whole request body is limited to 256 KiB; malformed or duplicate-key JSON is rejected.
 - `required_capabilities` is optional. When omitted the mandatory set for the type is applied; when supplied it must include the mandatory set: `classification`; `embedding` + `gpu_compute`; `llm_generation` + `cloud_llm`.
+- **Embedding submissions are always GPU tasks:** the Task API forces `requires_gpu=True` and applies a **2 GiB `min_gpu_memory_gb` floor** (the deployed CUDA embedding Handler's declared minimum). A caller may request more GPU memory, but cannot lower the floor below 2 GiB. This makes every embedding submission participate in the Secure Scheduler's VRAM capacity reservation.
 - Responses never echo the payload or expose Worker secrets, signed grants, or admin credentials.
 
 ### Automatic routing
@@ -916,3 +917,121 @@ Already-authorized computations are not interrupted by later policy changes: the
 - No new HTTP endpoints, dependencies, database, authentication mechanisms, or Worker HTTP protocol changes were introduced.
 
 Focused coverage lives in `tests/test_policy_engine.py`; existing scheduler/dispatcher tests remain the regression contract for reason codes, attempt lifecycle, and result handling.
+
+## Secure Scheduler & resource-aware assignment (Stage 4.5)
+
+The Scheduler now separates **eligibility** from **ranking** and makes assignment capacity-safe:
+
+```text
+TaskRequest
+   ↓
+PolicyEngine (trust, data, runtime, capability)      # Stage 4.4, unchanged
+   ↓
+Resource Eligibility (actual Runtime metrics + Controller GPU reservations)
+   ↓
+SchedulerScorer (resource-aware ranking)
+   ↓
+SchedulerRouter (deterministic selection)
+   ↓
+ExecutionDispatcher (atomic reservation + attempt creation, dynamic revalidation)
+   ↓
+Worker
+```
+
+No second scheduler, Worker protocol, HMAC scheme, database, or external dependency was added.
+
+### Resource eligibility rules
+
+Applied only to candidates already ALLOWed by the PolicyEngine; a resource check can never override a policy DENY.
+
+- Runtime status must remain `online`/`busy`; degraded/offline/maintenance retain the existing PolicyEngine/RuntimeFilter reason codes.
+- Tasks that need GPU resources (`requires_gpu=True` or `min_gpu_memory_gb` set) require actual valid GPU metrics (`gpu_metrics_available`, total/used memory) from the Worker heartbeat. Missing metrics fail closed (`gpu_metrics_unavailable`); inconsistent metrics fail closed (`gpu_metrics_invalid`). Task API embedding submissions automatically satisfy this by forcing `requires_gpu=True` and a 2 GiB memory floor.
+- Available GPU memory is computed from measured total/used MiB: `available_gib = max(0, (total_mib - used_mib) / 1024)`.
+- Only the **unreserved** remainder is schedulable: a task with `min_gpu_memory_gb = X` is eligible only when `available_gib - reserved_gpu_memory_gb ≥ X`. Rejection uses the new stable code `gpu_memory_reserved`.
+- Invalid reservation values fail closed (`invalid_resource_reservation`). A GPU attempt that somehow has no Controller reservation is denied at Offer and Start (`resource_reservation_missing`) and cannot obtain an execution grant; non-GPU internal attempts without reservations remain compatible because they reserve no capacity.
+- Existing maximum-latency checks (`latency_requirement_not_met`, `latency_metrics_*`) and GPU memory checks from Stage 4.4 remain in force.
+- Stale resource snapshots are handled by the existing heartbeat timeout: the NodeRegistry marks the Worker Runtime offline, and the PolicyEngine denies it before resources are considered.
+- Resource checks use measurements and Controller reservations only; Worker ID and NodeType are never used to infer GPU capability.
+
+### Scoring formula (existing SchedulerScorer, extended)
+
+Two profiles are selected from the task requirements:
+
+- **GPU profile** (task needs GPU): weights `gpu_memory 0.35`, `gpu_utilization 0.30`, `latency 0.20`, `queue_depth 0.15`.
+- **CPU profile**: weights `cpu_headroom 0.35`, `memory_headroom 0.25`, `latency 0.25`, `queue_depth 0.15`.
+
+Normalized components are on a 0–100 scale:
+
+| Component | Formula |
+|---|---|
+| `gpu_memory` | available GPU GiB **after reservations**; `min(available / (2 × required), 1) × 100`, or `available / total × 100` when no memory requirement |
+| `gpu_utilization` | `100 - gpu_usage` |
+| `cpu_headroom` | `100 - cpu_usage` |
+| `memory_headroom` | `100 - memory_usage` |
+| `latency` | `100 / (1 + latency_ms / reference_ms)`; reference is `max_latency_ms` when set, otherwise `latency_reference_ms` (100 ms) |
+| `queue_depth` | `100 / (1 + queue_depth)` |
+
+Missing or invalid metrics are removed and the remaining weights are renormalized; if no usable metric remains the candidate is unscored (`reason_code="insufficient_metrics"`) and cannot be selected. If **all** candidates are unscored, the task is rejected (`no_scoreable_candidates`).
+
+Deterministic adjustments:
+
+- High-priority tasks (`priority > 5`) apply a bounded boost to the latency/queue weights: `1 + min(max_priority_boost, priority_latency_boost × (priority - 5))`; default priority 5 leaves the base weights unchanged.
+- BUSY Workers remain eligible but receive a configurable health factor (`busy_health_factor = 0.9`) on the final score.
+- Final scores are rounded to 4 decimals; the Router ranks deterministically by `(-score, latency, queue_depth, node_id)`. Equal scores therefore pick the lexicographically smallest node ID (stable tie-break).
+
+Weights, latency reference, priority boost, and BUSY health factor are simple `ScorerConfig` values; there is no machine learning or predictive scheduling.
+
+### Secure assignment and reservation lifecycle
+
+`backend/services/resource_reservations.py` provides an in-memory, thread-safe `ResourceReservationRegistry`. Each reservation binds one execution attempt to a Worker and a GPU-memory quantity:
+
+```text
+ResourceReservation(attempt_id, task_id, worker_id, gpu_memory_gb, created_at)
+```
+
+Lifecycle and synchronization:
+
+1. **Created atomically** with the execution attempt: after PolicyEngine/resource filtering and scoring, the Dispatcher enters the existing `AttemptRegistry` coordination lock, re-checks capacity against the current reservation totals, commits the reservation, and creates the attempt. Concurrent `schedule_next` calls are serialized here, so they cannot overcommit a Worker.
+2. **Associated** with the exact task and attempt; reservations are never shared or transferred.
+3. **Released** on attempt expiration (`execution_timeout`), task cancellation, successful result acceptance, or failed result acceptance. Release is idempotent.
+4. **Never released while an attempt is RUNNING** (except its own terminal transition), so an active authorized execution cannot be invalidated by reservation cleanup.
+5. **GPU attempts without a reservation fail closed:** Offer publication skips them and Start authorization raises `resource_reservation_missing`; no new execution grant is issued. All production attempts are created with reservations by `schedule_next`.
+6. **No persistence:** reservations, attempts, and tasks are Controller-process memory, consistent with the existing architecture.
+
+If a concurrent scheduling race exhausts capacity after scoring, the Dispatcher tries the next ranked candidate under the lock; if none remains, the task is rejected with `gpu_memory_reserved` instead of being assigned.
+
+### Dynamic revalidation
+
+The Dispatcher revalidates at the existing authorization boundaries:
+
+- **Offer publication** (`get_offer_for_worker`): fresh PolicyEngine evaluation plus capacity revalidation against current reservations; a degraded/offline/unauthorized Worker receives no offer.
+- **Start authorization** (`_authorize_start`): under the Worker authorization lock, the PolicyEngine re-evaluates Trust/data/Runtime/capability, the trust version must still match, and capacity is revalidated before the RUNNING transition and grant. Failure yields `ExecutionDenied` with the concrete reason and no execution grant.
+- **Already RUNNING tasks are not interrupted or reassigned**: a later resource change does not cancel the attempt; the existing result/receipt lifecycle completes normally. Reservations remain until the terminal transition.
+
+### Failure and rejection reason codes
+
+Preserved from Stage 4.4 / RuntimeFilter: `trust_status_not_trusted`, `trust_expired`, `trust_expiration_missing`, `trust_expiration_invalid`, `trust_state_invalid`, `data_class_not_authorized`, `unknown_data_class`, `authorization_invalid`, `runtime_status_*`, `gpu_metrics_unavailable`, `gpu_metrics_incomplete`, `gpu_metrics_invalid`, `insufficient_gpu_memory`, `invalid_gpu_memory_requirement`, `latency_requirement_not_met`, `latency_metrics_unavailable`, `latency_metrics_invalid`, `invalid_latency_requirement`, `required_capability_missing`, `invalid_required_capability`, `no_candidates`, `no_scoreable_candidates`.
+
+New Stage 4.5 codes:
+
+| Code | Meaning |
+|---|---|
+| `gpu_memory_reserved` | Unreserved GPU memory is insufficient for a new assignment (also used as the task rejection error code when capacity is exhausted) |
+| `invalid_resource_reservation` | Missing/invalid reservation total or reservation input; fail closed |
+| `resource_reservation_missing` | A GPU task attempt has no Controller reservation; Offer is withheld and Start is denied |
+
+### Example routing
+
+- **CPU task** (`classification`, required capabilities `classification`): PolicyEngine allows a trusted CPU Worker with matching data authorization; CPU-profile scoring picks the least loaded candidate; no GPU reservations are required.
+- **GPU task** (`embedding`, required capabilities `embedding` + `gpu_compute`): only trusted/online Workers with verified capabilities and measured GPU metrics pass policy. Task API submissions default to `requires_gpu=True` with a 2 GiB `min_gpu_memory_gb` floor; a caller may request more (for example 4 GiB), and at least that much unreserved GPU memory is required. The GPU profile ranks remaining capacity, utilization, latency, and queue depth.
+- **Cloud LLM task** (`llm_inference`, `llm_generation` + `cloud_llm`): routed to a configured Cloud LLM Worker via the same PolicyEngine and scoring path; trust/data/runtime/capability checks are unchanged and no GPU reservation is needed.
+
+### Known limitations
+
+- Reservations cover GPU memory only. Task API embedding submissions always reserve at least 2 GiB; other caller-declared GPU tasks reserve their `min_gpu_memory_gb` (0 GiB when omitted). CPU/system-memory/network resources are not reserved, and internal callers that bypass the Task API can still submit GPU tasks without a memory amount (they must then go through the normal Dispatcher reservation path, which records 0 GiB).
+- No preemption, migration, or reassignment of RUNNING tasks; no reservation of network/disk resources.
+- Scoring is deterministic heuristic ranking, not an optimizer; all state is in-memory per Controller process (no distributed synchronization).
+- Reservation/capacity checks depend on heartbeat freshness; stale Workers are excluded by Runtime status rather than by a separate snapshot-age field.
+- No policy administration, quota API, or resource-request fields beyond the existing task model were added; no real Cloud LLM API calls are part of the automated tests.
+
+Focused coverage lives in `tests/test_secure_scheduler.py`; existing scheduler, execution, Worker API, and integration suites remain the regression contract.

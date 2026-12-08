@@ -23,6 +23,12 @@ from backend.models.task import TaskStatus
 from backend.models.task_record import TaskRecord
 from backend.nodes.registry import NodeNotFound, NodeRegistry
 from backend.scheduler.engine import SchedulerEngine
+from backend.scheduler.resource_filter import (
+    REASON_RESOURCE_RESERVATION_MISSING,
+    evaluate_gpu_capacity,
+    gpu_resources_required,
+    required_gpu_memory_gb,
+)
 from backend.scheduler.router import SchedulerRouter
 from backend.scheduler.scorer import SchedulerScorer
 from backend.security.policy_engine import PolicyContext, PolicyEngine
@@ -31,6 +37,9 @@ from backend.services.attempt_registry import (
     AttemptRegistry,
     ExecutionAttemptError,
     ResultConflict,
+)
+from backend.services.resource_reservations import (
+    ResourceReservationRegistry,
 )
 from backend.tasks.registry import TaskNotFound, TaskVersionConflict
 from backend.tasks.service import TaskService
@@ -77,6 +86,7 @@ class ExecutionDispatcher:
         *,
         attempt_ttl: timedelta = timedelta(minutes=5),
         policy_engine: PolicyEngine | None = None,
+        resource_reservations: ResourceReservationRegistry | None = None,
     ):
         if attempt_ttl <= timedelta(0):
             raise ValueError("attempt_ttl must be positive")
@@ -93,44 +103,85 @@ class ExecutionDispatcher:
             if policy_engine is not None
             else PolicyEngine()
         )
+        self._reservations = (
+            resource_reservations
+            if resource_reservations is not None
+            else ResourceReservationRegistry()
+        )
 
     def schedule_next(self) -> TaskRecord | None:
-        """Claim one task and publish a scheduled attempt or a rejection."""
+        """Claim one task and publish a scheduled attempt or a rejection.
+
+        Candidates are filtered by the unified policy and then by resource
+        capacity. The final candidate choice, GPU-memory reservation, and
+        attempt creation are committed atomically under the AttemptRegistry
+        coordination lock, so concurrent scheduling calls cannot overcommit a
+        Worker's available resources.
+        """
         task = self._tasks.claim_next_task()
         if task is None:
             return None
 
         try:
             nodes = self._nodes.list_nodes()
-            eligible = self._scheduler.evaluate(nodes, task.request, now=self._now())
-            scores = self._scorer.score_all(eligible.candidates, task.request)
+            eligible = self._scheduler.evaluate(
+                nodes, task.request, now=self._now(),
+            )
+            candidates, resource_denials = self._resource_candidates(
+                eligible.candidates, task.request,
+            )
+            scores = self._scorer.score_all(
+                candidates,
+                task.request,
+                reserved_gpu_memory_gb=self._reservations.reserved_gpu_memory_gb,
+            )
             route = self._router.route(task.request, scores)
             with self._attempts.coordination():
                 if route.selected is None:
                     return self._tasks.transition_task(
                         task.task_id, task.task_version, TaskStatus.REJECTED,
-                        error_code=route.reason_code,
+                        error_code=self._rejection_code(
+                            candidates, resource_denials, route.reason_code,
+                        ),
                     )
 
                 now = self._now()
+                selected = self._select_reservable(
+                    route.ranked_candidates, task.request,
+                )
+                if selected is None:
+                    return self._tasks.transition_task(
+                        task.task_id, task.task_version, TaskStatus.REJECTED,
+                        error_code="gpu_memory_reserved",
+                    )
+
                 attempt = ExecutionAttempt(
                     task_id=task.task_id,
-                    worker_id=route.selected.node_id,
-                    selected_trust_version=route.selected.trust_version,
+                    worker_id=selected.node_id,
+                    selected_trust_version=selected.trust_version,
                     controller_epoch=self._attempts.controller_epoch,
                     created_at=now,
                     expires_at=now + self._attempt_ttl,
                 )
 
-                def schedule() -> None:
-                    nonlocal task
-                    task = self._transition_execution_task(
-                        task.task_id, task.task_version, TaskStatus.SCHEDULED,
-                        selected_node_id=attempt.worker_id,
-                        selected_trust_version=attempt.selected_trust_version,
-                    )
+                reserved = False
+                try:
+                    self._reserve_attempt(attempt, task.request, now)
+                    reserved = True
 
-                self._attempts.create_attempt(attempt, commit=schedule)
+                    def schedule() -> None:
+                        nonlocal task
+                        task = self._transition_execution_task(
+                            task.task_id, task.task_version, TaskStatus.SCHEDULED,
+                            selected_node_id=attempt.worker_id,
+                            selected_trust_version=attempt.selected_trust_version,
+                        )
+
+                    self._attempts.create_attempt(attempt, commit=schedule)
+                except Exception:
+                    if reserved:
+                        self._reservations.release(attempt.attempt_id)
+                    raise
                 return task
         except Exception:
             # If another caller already cancelled the task, its decision wins.
@@ -146,6 +197,106 @@ class ExecutionDispatcher:
                         if self._tasks.get_task(task.task_id).status is TaskStatus.FILTERING:
                             raise
             raise
+
+    @staticmethod
+    def _rejection_code(candidates, resource_denials, route_reason_code: str) -> str:
+        if not candidates and resource_denials:
+            if "gpu_memory_reserved" in resource_denials:
+                return "gpu_memory_reserved"
+            return resource_denials[0]
+        return route_reason_code
+
+    def _resource_candidates(self, candidates, task):
+        """Apply reserved-capacity filtering to policy-approved candidates."""
+
+        eligible = []
+        denials = []
+
+        for candidate in candidates:
+            try:
+                reserved = self._reservations.reserved_gpu_memory_gb(
+                    candidate.node_id
+                )
+            except Exception:
+                denials.append("invalid_resource_reservation")
+                continue
+
+            resource = evaluate_gpu_capacity(
+                candidate.node,
+                task,
+                reserved_gpu_memory_gb=reserved,
+            )
+
+            if resource.eligible:
+                eligible.append(candidate)
+            else:
+                denials.append(resource.reason_code)
+
+        return eligible, denials
+
+    def _select_reservable(self, ranked_candidates, task):
+        """Pick the best candidate that still has capacity under the lock."""
+
+        for scored in ranked_candidates:
+            if scored.score is None:
+                continue
+            try:
+                reserved = self._reservations.reserved_gpu_memory_gb(
+                    scored.node_id
+                )
+            except Exception:
+                continue
+            resource = evaluate_gpu_capacity(
+                scored.candidate.node,
+                task,
+                reserved_gpu_memory_gb=reserved,
+            )
+            if resource.eligible:
+                return scored
+        return None
+
+    def _reserve_attempt(self, attempt, task, now):
+        required = (
+            required_gpu_memory_gb(task)
+            if gpu_resources_required(task)
+            else 0.0
+        )
+        return self._reservations.reserve(
+            attempt_id=attempt.attempt_id,
+            task_id=attempt.task_id,
+            worker_id=attempt.worker_id,
+            gpu_memory_gb=required,
+            created_at=now,
+        )
+
+    def _attempt_reservation_denial(self, attempt, task, node) -> str | None:
+        """Revalidate reservations/capacity at offer and Start time.
+
+        A GPU task attempt without a Controller reservation fails closed.
+        Non-GPU internal attempts remain compatible (no capacity is reserved
+        for them, and PolicyEngine/Runtime checks still apply).
+        """
+
+        reservation = self._reservations.get(attempt.attempt_id)
+        if reservation is None:
+            if gpu_resources_required(task):
+                return REASON_RESOURCE_RESERVATION_MISSING
+            return None
+
+        try:
+            reserved = self._reservations.reserved_gpu_memory_gb(
+                node.identity.node_id
+            )
+        except Exception:
+            return "invalid_resource_reservation"
+
+        others = max(0.0, reserved - reservation.gpu_memory_gb)
+
+        resource = evaluate_gpu_capacity(
+            node, task, reserved_gpu_memory_gb=others,
+        )
+
+        return None if resource.eligible else resource.reason_code
 
     def get_execution_snapshot(self, task_id: str) -> ExecutionSnapshot:
         """Read one task and its latest execution records under the writer guard."""
@@ -210,6 +361,10 @@ class ExecutionDispatcher:
                 if not evaluation.allowed:
                     continue
                 if node.trust.version != attempt.selected_trust_version:
+                    continue
+                if self._attempt_reservation_denial(
+                    attempt, task.request, node,
+                ) is not None:
                     continue
                 return ExecutionOffer.from_attempt(attempt)
         return None
@@ -311,6 +466,12 @@ class ExecutionDispatcher:
         if not evaluation.allowed:
             raise ExecutionDenied(evaluation.reason_code)
 
+        reservation_denial = self._attempt_reservation_denial(
+            attempt, task.request, node,
+        )
+        if reservation_denial is not None:
+            raise ExecutionDenied(reservation_denial)
+
         if wire_error is not None:
             raise wire_error
 
@@ -335,6 +496,7 @@ class ExecutionDispatcher:
             if accepted is not None:
                 if accepted.result_digest != digest:
                     raise ResultConflict("The attempt already has a different result")
+                self._reservations.release(attempt.attempt_id)
                 return accepted
 
             task = self._tasks.get_task(attempt.task_id)
@@ -367,13 +529,15 @@ class ExecutionDispatcher:
                 result_digest=digest,
                 accepted_at=now,
             )
-            return self._attempts.finalize_result(
+            finalized = self._attempts.finalize_result(
                 receipt,
                 commit=partial(
                     self._transition_execution_task, task.task_id, task.task_version, target,
                     result=result, error_code=result.error_code,
                 ),
             )
+            self._reservations.release(attempt.attempt_id)
+            return finalized
 
     def cancel(self, task_id: str, expected_version: int) -> TaskRecord:
         """Cancel through TaskService and close any corresponding active attempt."""
@@ -393,6 +557,7 @@ class ExecutionDispatcher:
             self._attempts.close_attempt(
                 attempt.attempt_id, AttemptStatus.CANCELLED, self._now(), commit=cancel_task,
             )
+            self._reservations.release(attempt.attempt_id)
             return cancelled
 
     def expire_attempts(self) -> list[ExecutionAttempt]:
@@ -428,9 +593,11 @@ class ExecutionDispatcher:
                     error_code="execution_timeout",
                 )
 
-        return self._attempts.close_attempt(
+        expired = self._attempts.close_attempt(
             attempt.attempt_id, AttemptStatus.EXPIRED, now, commit=fail_task,
         )
+        self._reservations.release(attempt.attempt_id)
+        return expired
 
     def _transition_execution_task(
         self, task_id: str, expected_version: int, target_status: TaskStatus, **changes: object,

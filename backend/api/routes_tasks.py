@@ -25,7 +25,7 @@ from backend.api.dependencies import (
     get_execution_dispatcher,
     get_task_service,
 )
-from backend.models.task import TaskRequest, TaskStatus
+from backend.models.task import TaskRequest, TaskStatus, TaskType
 from backend.models.task_api import (
     MANDATORY_CAPABILITIES,
     MAX_CAPABILITIES,
@@ -46,6 +46,11 @@ router = APIRouter(prefix="/api/v1/tasks", tags=["Tasks"])
 
 MAX_TASK_REQUEST_BYTES = 256 * 1024
 MAX_TASK_PAYLOAD_BYTES = 64 * 1024
+
+# The deployed CUDA embedding Handler declares requires_gpu=True and
+# min_gpu_memory_gb=2.0. Embedding API submissions therefore default to that
+# GPU-memory floor so they participate in Stage 4.5 capacity reservations.
+EMBEDDING_GPU_MEMORY_FLOOR_GB = 2.0
 
 _TERMINAL_STATUSES = frozenset({
     TaskStatus.COMPLETED,
@@ -159,14 +164,31 @@ def _build_task_request(submission: TaskSubmitRequest) -> TaskRequest:
             detail="Task payload is too large",
         )
 
+    requires_gpu = submission.requires_gpu
+    min_gpu_memory_gb = submission.min_gpu_memory_gb
+
+    if submission.task_type is TaskType.EMBEDDING:
+        # Embedding is a CUDA-only task type. It must always require GPU
+        # metrics and reserve at least the Handler's declared GPU-memory floor.
+        requires_gpu = True
+        requested_memory = (
+            submission.min_gpu_memory_gb
+            if submission.min_gpu_memory_gb is not None
+            else 0.0
+        )
+        min_gpu_memory_gb = max(
+            EMBEDDING_GPU_MEMORY_FLOOR_GB,
+            requested_memory,
+        )
+
     return TaskRequest(
         task_type=submission.task_type,
         payload=submission.payload,
         data_class=submission.data_class,
         required_capabilities=required_capabilities,
         priority=submission.priority,
-        requires_gpu=submission.requires_gpu,
-        min_gpu_memory_gb=submission.min_gpu_memory_gb,
+        requires_gpu=requires_gpu,
+        min_gpu_memory_gb=min_gpu_memory_gb,
         max_latency_ms=submission.max_latency_ms,
     )
 

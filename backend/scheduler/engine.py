@@ -1,13 +1,19 @@
-"""Deterministic Scheduler candidate filtering via the unified Policy Engine."""
+"""Deterministic Scheduler candidate filtering via PolicyEngine and resources."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from math import isfinite
 
 from backend.models.node import ComputeNode
 from backend.models.runtime_state import RuntimeStatus
 from backend.models.task import TaskRequest
 
+from backend.scheduler.resource_filter import (
+    REASON_INVALID_RESOURCE_RESERVATION,
+    evaluate_gpu_capacity,
+    gpu_resources_required,
+)
 from backend.security.policy_engine import (
     PolicyContext,
     PolicyEngine,
@@ -133,12 +139,62 @@ class SchedulerEngine:
             runtime_reason_code=evaluation.reason_code,
         )
 
+    def _resource_decision(
+        self,
+        node: ComputeNode,
+        task: TaskRequest,
+        *,
+        reserved_gpu_memory_gb: Callable[[str], float] | None,
+    ) -> NodeSchedulingDecision | None:
+        """Return a capacity denial, or None when the node is resource-eligible."""
+
+        if reserved_gpu_memory_gb is None or not gpu_resources_required(task):
+            return None
+
+        try:
+            reserved = reserved_gpu_memory_gb(node.identity.node_id)
+            if (
+                not isinstance(reserved, (int, float))
+                or isinstance(reserved, bool)
+                or not isfinite(reserved)
+                or reserved < 0
+            ):
+                raise ValueError("Invalid reservation total")
+        except Exception:
+            return NodeSchedulingDecision(
+                node_id=node.identity.node_id,
+                eligible=False,
+                reason_code=REASON_INVALID_RESOURCE_RESERVATION,
+                trust_version=node.trust.version,
+                runtime_status=node.runtime.status,
+                trust_reason_code="eligible",
+                runtime_reason_code=REASON_INVALID_RESOURCE_RESERVATION,
+            )
+
+        resource = evaluate_gpu_capacity(
+            node, task, reserved_gpu_memory_gb=reserved,
+        )
+
+        if resource.eligible:
+            return None
+
+        return NodeSchedulingDecision(
+            node_id=node.identity.node_id,
+            eligible=False,
+            reason_code=resource.reason_code,
+            trust_version=node.trust.version,
+            runtime_status=node.runtime.status,
+            trust_reason_code="eligible",
+            runtime_reason_code=resource.reason_code,
+        )
+
     def evaluate(
         self,
         nodes: Iterable[ComputeNode],
         task: TaskRequest,
         *,
         now: datetime | None = None,
+        reserved_gpu_memory_gb: Callable[[str], float] | None = None,
     ) -> SchedulerResult:
 
         # Use one consistent time for all policy decisions.
@@ -176,6 +232,15 @@ class SchedulerEngine:
             )
             evaluation = self._policy_engine.evaluate(context)
             decision = self._decision(node, evaluation)
+
+            if decision.eligible:
+                resource_denial = self._resource_decision(
+                    node, task,
+                    reserved_gpu_memory_gb=reserved_gpu_memory_gb,
+                )
+                if resource_denial is not None:
+                    decision = resource_denial
+
             decisions.append(decision)
 
             if decision.eligible:
