@@ -19,6 +19,34 @@ ENV_FILE = BASE_DIR / ".env"
 SECRET_CONFIG_KEY = "TRUSTROUTE_NODE_SECRETS"
 ADMIN_ID_CONFIG_KEY = "TRUSTROUTE_ADMIN_ID"
 ADMIN_TOKEN_CONFIG_KEY = "TRUSTROUTE_ADMIN_TOKEN"
+DATABASE_URL_CONFIG_KEY = "DATABASE_URL"
+
+
+def load_database_url(
+    env_file: Path = ENV_FILE,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return the configured SQLite URL, or None when persistence is disabled.
+
+    This only reads configuration. It never opens or creates a database file;
+    URL validation is performed by ``backend.database.db.parse_database_url``.
+    System environment values take precedence over the env file.
+    """
+
+    if environ is None:
+        environ = os.environ
+
+    file_config = dotenv_values(env_file, interpolate=False)
+    raw = environ.get(
+        DATABASE_URL_CONFIG_KEY,
+        file_config.get(DATABASE_URL_CONFIG_KEY),
+    )
+
+    if not isinstance(raw, str):
+        return None
+
+    value = raw.strip()
+    return value or None
 
 
 @dataclass(frozen=True)

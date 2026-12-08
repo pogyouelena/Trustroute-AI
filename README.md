@@ -1035,3 +1035,61 @@ New Stage 4.5 codes:
 - No policy administration, quota API, or resource-request fields beyond the existing task model were added; no real Cloud LLM API calls are part of the automated tests.
 
 Focused coverage lives in `tests/test_secure_scheduler.py`; existing scheduler, execution, Worker API, and integration suites remain the regression contract.
+
+## SQLite database foundation (Stage 4.6.1)
+
+`backend/database/` now contains the infrastructure for persistence. **Business-state persistence is not wired in yet** (Trust, Tasks, Attempts, Receipts, and recovery are later Stage 4.6 steps); importing the database modules has no side effects and never opens or creates a database file.
+
+### DATABASE_URL configuration
+
+Persistence is opt-in. `DATABASE_URL` is read by `load_database_url()` in `backend/core/config.py` (environment takes precedence over `.env`). If it is absent/blank, no database is configured; existing in-memory behavior is unchanged.
+
+Supported forms:
+
+| Form | Meaning |
+|---|---|
+| `sqlite:///./trustroute.db` | Relative path resolved against the project root |
+| `sqlite:///data/trustroute.db` | Relative path resolved against the project root |
+| `sqlite:///C:/data/trustroute.db` | Absolute Windows path |
+| `sqlite:////opt/trustroute.db` | Absolute POSIX path |
+| `sqlite:///:memory:` | Isolated in-memory SQLite database |
+
+All other schemes (PostgreSQL, MySQL, `file://`, plain filesystem paths), authority components, query parameters, fragments, and empty paths are rejected with `DatabaseConfigurationError`. Relative/absolute paths are resolved without opening the database. `.env.example` already documents `DATABASE_URL=sqlite:///./trustroute.db`; `.gitignore` excludes SQLite files and WAL/SHM sidecars.
+
+### Connection and transaction behavior
+
+`Database` wraps one explicit SQLite connection:
+
+- `connect()` / `initialize()` / `close()` with idempotent close and idempotent schema initialization.
+- `sqlite3` only, no ORM or new dependency.
+- `PRAGMA foreign_keys = ON`, configurable `busy_timeout`, and `synchronous = FULL` by default (or `NORMAL`).
+- File databases run in WAL mode; `:memory:` databases are supported safely and are never replaced by fallback.
+- One serialized connection lock; `transaction()` uses `BEGIN IMMEDIATE`, commits on success, rolls back on any exception, and rejects unsafe nested transactions.
+- Schema initialization and migration are versioned with `PRAGMA user_version = 1`, created in a transaction; repeated startup verifies the schema and is idempotent. Unsupported versions, incomplete schemas, unreadable locations, WAL failures, and initialization failures fail closed — no silent in-memory fallback.
+
+`SQLiteRepository` is the foundation for future typed repositories: it owns a `Database`, exposes `initialize()`, `schema_version`, `is_initialized`, context-managed lifecycle, and safe transactional statement helpers. It currently implements no business-state methods.
+
+### Schema version 1
+
+The initial base schema (JSON payloads stored as TEXT, UTC ISO-8601 timestamp strings) covers:
+
+| Table | Purpose |
+|---|---|
+| `controller_state` | Single-row current Controller epoch and restart history hint |
+| `nodes` | Node identity, Trust, Runtime snapshot/status, Trust version |
+| `tasks` | Task request JSON, status, task version, priority, selection, result/error |
+| `queue_entries` | Persisted queue priority + FIFO sequence (ordered by priority DESC, sequence ASC) |
+| `attempts` | Execution attempts, epoch binding, statuses, expiry, result digest |
+| `receipts` | One accepted receipt per attempt (PK/unique attempt constraint, digest) |
+| `audit_events` | Append-only Trust/admin security audit rows (no credentials/headers) |
+
+Useful indexes cover task status/order, queue order, attempt task/status/epoch, receipt task, and audit timestamp/action/node. Foreign keys connect tasks/attempts/receipts/queue entries to nodes and tasks; audit events remain standalone security evidence. Audit event IDs are primary keys. No API keys, node secrets, admin tokens, HMAC material, or raw authentication headers belong in any database column.
+
+### Current limitations
+
+- This stage implements infrastructure only. Trust/Runtime/Task/Attempt/Receipt persistence, startup hydration, restart recovery, and SQLite audit writing are later Stage 4.6 steps.
+- The application does not yet consume `DATABASE_URL`; there is no automatic database creation during ordinary tests or app imports.
+- The current concurrency model is one Controller process with one serialized SQLite writer; multi-controller/DB synchronization is not supported.
+- SQL values that will be inserted by later repository methods must be derived from the existing Pydantic models; the schema follows those model fields but does not yet provide JSON validation for every column.
+
+Focused coverage lives in `tests/test_database.py`.
