@@ -1,0 +1,325 @@
+"""Authenticated Controller task management API.
+
+The API is a thin authenticated front door over the existing in-process
+``TaskService`` and ``ExecutionDispatcher``. It does not implement a second
+task execution or scheduling mechanism: subscription queues the task and the
+existing execution runner/dispatcher performs scheduling.
+"""
+
+import json
+from typing import Annotated
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Path,
+    Request,
+    Response,
+    status,
+)
+from fastapi.concurrency import run_in_threadpool
+from pydantic import ValidationError
+
+from backend.api.dependencies import (
+    get_execution_dispatcher,
+    get_task_service,
+)
+from backend.models.task import TaskRequest, TaskStatus
+from backend.models.task_api import (
+    MANDATORY_CAPABILITIES,
+    MAX_CAPABILITIES,
+    SUPPORTED_TASK_TYPES,
+    TaskAttemptResponse,
+    TaskResultResponse,
+    TaskStatusResponse,
+    TaskSubmitRequest,
+)
+from backend.security.admin_auth import require_admin
+from backend.services.execution import ExecutionDispatcher
+from backend.tasks.registry import TaskNotFound
+from backend.tasks.service import TaskService
+
+
+router = APIRouter(prefix="/api/v1/tasks", tags=["Tasks"])
+
+MAX_TASK_REQUEST_BYTES = 256 * 1024
+MAX_TASK_PAYLOAD_BYTES = 64 * 1024
+
+_TERMINAL_STATUSES = frozenset({
+    TaskStatus.COMPLETED,
+    TaskStatus.FAILED,
+    TaskStatus.REJECTED,
+    TaskStatus.CANCELLED,
+})
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _reject_json_constant(_value):
+    raise ValueError("Non-finite JSON value")
+
+
+def _strict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+async def _read_json_object(request: Request) -> dict:
+    """Read one bounded, strictly parsed JSON object from the request body."""
+
+    body = bytearray()
+
+    async for chunk in request.stream():
+
+        if len(body) + len(chunk) > MAX_TASK_REQUEST_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Task request body is too large",
+            )
+
+        body.extend(chunk)
+
+    if not body:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Task request body is required",
+        )
+
+    try:
+        text = body.decode("utf-8")
+        data = json.loads(
+            text,
+            object_pairs_hook=_strict_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Task request body is not valid JSON",
+        ) from None
+
+    if type(data) is not dict:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Task request body must be a JSON object",
+        )
+
+    return data
+
+
+def _build_task_request(submission: TaskSubmitRequest) -> TaskRequest:
+    """Validate task-type capabilities and build the existing TaskRequest."""
+
+    if submission.task_type not in SUPPORTED_TASK_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Unsupported task type for this deployment",
+        )
+
+    mandatory = MANDATORY_CAPABILITIES[submission.task_type]
+
+    if submission.required_capabilities is None:
+        required_capabilities = list(mandatory)
+    else:
+        required_capabilities = list(dict.fromkeys(
+            submission.required_capabilities
+        ))
+        if len(required_capabilities) > MAX_CAPABILITIES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Too many required capabilities",
+            )
+        if not set(mandatory).issubset(required_capabilities):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Required capabilities do not match the task type",
+            )
+
+    try:
+        payload_bytes = json.dumps(
+            submission.payload,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Task payload is not valid JSON",
+        ) from None
+
+    if len(payload_bytes) > MAX_TASK_PAYLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Task payload is too large",
+        )
+
+    return TaskRequest(
+        task_type=submission.task_type,
+        payload=submission.payload,
+        data_class=submission.data_class,
+        required_capabilities=required_capabilities,
+        priority=submission.priority,
+        requires_gpu=submission.requires_gpu,
+        min_gpu_memory_gb=submission.min_gpu_memory_gb,
+        max_latency_ms=submission.max_latency_ms,
+    )
+
+
+@router.post(
+    "",
+    response_model=TaskStatusResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        401: {"description": "Admin authentication required"},
+        413: {"description": "Task request body or payload is too large"},
+        422: {"description": "Invalid task submission"},
+        503: {"description": "Execution services are unavailable"},
+    },
+)
+async def submit_task(
+    request: Request,
+    response: Response,
+    task_service: Annotated[TaskService, Depends(get_task_service)],
+    _admin_id: Annotated[str, Depends(require_admin)],
+) -> TaskStatusResponse:
+
+    data = await _read_json_object(request)
+
+    try:
+        submission = TaskSubmitRequest.model_validate(data)
+    except ValidationError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid task submission",
+        ) from None
+
+    task_request = _build_task_request(submission)
+    record = await run_in_threadpool(
+        task_service.submit_task, task_request,
+    )
+
+    response.headers.update(_NO_STORE)
+    return TaskStatusResponse.from_record(record)
+
+
+@router.get(
+    "/{task_id}",
+    response_model=TaskStatusResponse,
+    responses={
+        401: {"description": "Admin authentication required"},
+        404: {"description": "Task not found"},
+        503: {"description": "Execution services are unavailable"},
+    },
+)
+def get_task(
+    task_id: Annotated[str, Path(min_length=1, max_length=128)],
+    response: Response,
+    task_service: Annotated[TaskService, Depends(get_task_service)],
+    _admin_id: Annotated[str, Depends(require_admin)],
+) -> TaskStatusResponse:
+
+    try:
+        record = task_service.get_task(task_id)
+    except TaskNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found",
+        ) from None
+
+    response.headers.update(_NO_STORE)
+    return TaskStatusResponse.from_record(record)
+
+
+@router.get(
+    "/{task_id}/result",
+    response_model=TaskResultResponse,
+    responses={
+        401: {"description": "Admin authentication required"},
+        404: {"description": "Task not found"},
+        409: {"description": "Task result is not available yet"},
+        503: {"description": "Execution services are unavailable"},
+    },
+)
+def get_task_result(
+    task_id: Annotated[str, Path(min_length=1, max_length=128)],
+    response: Response,
+    dispatcher: Annotated[
+        ExecutionDispatcher, Depends(get_execution_dispatcher)
+    ],
+    _admin_id: Annotated[str, Depends(require_admin)],
+) -> TaskResultResponse:
+
+    try:
+        snapshot = dispatcher.get_execution_snapshot(task_id)
+    except TaskNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found",
+        ) from None
+
+    task = snapshot.task
+
+    if task.status not in _TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task result is not available yet",
+        )
+
+    response.headers.update(_NO_STORE)
+    return TaskResultResponse(
+        task_id=task.task_id,
+        status=task.status,
+        error_code=task.error_code,
+        result=task.result,
+        receipt=snapshot.receipt,
+        finished_at=task.finished_at,
+    )
+
+
+@router.get(
+    "/{task_id}/attempt",
+    response_model=TaskAttemptResponse,
+    responses={
+        401: {"description": "Admin authentication required"},
+        404: {"description": "Task or attempt not found"},
+        503: {"description": "Execution services are unavailable"},
+    },
+)
+def get_task_attempt(
+    task_id: Annotated[str, Path(min_length=1, max_length=128)],
+    response: Response,
+    dispatcher: Annotated[
+        ExecutionDispatcher, Depends(get_execution_dispatcher)
+    ],
+    _admin_id: Annotated[str, Depends(require_admin)],
+) -> TaskAttemptResponse:
+
+    try:
+        snapshot = dispatcher.get_execution_snapshot(task_id)
+    except TaskNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found",
+        ) from None
+
+    if snapshot.attempt is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task attempt not found",
+        )
+
+    task = snapshot.task
+    response.headers.update(_NO_STORE)
+    return TaskAttemptResponse(
+        task_id=task.task_id,
+        status=task.status,
+        selected_node_id=task.selected_node_id,
+        selected_trust_version=task.selected_trust_version,
+        attempt=snapshot.attempt,
+        receipt=snapshot.receipt,
+    )

@@ -460,4 +460,258 @@ It prints only the model, finish reason, token usage, text length, and a short p
 - This MVP supports one non-streaming Chat Completions call per task. It does not implement tool calling, web search, multi-turn conversation, local token counting, or streaming; `usage` and `finish_reason` are taken from the validated provider response.
 - The provider must be OpenAI-compatible; provider-specific response extensions are ignored/strictly rejected when outside the protocol above.
 
-Other production GPU/CUDA providers and LLM agent/tool features remain outside this stage. The Worker continues to require HTTPS for remote Controllers.
+## Multi-Worker runtime and task orchestration (MVP)
+
+This stage integrates the three real compute handlers into one distributed runtime. The Controller accepts authenticated tasks, selects Workers by **verified signed capabilities** (never hard-coded Worker IDs), and collects signed execution results and receipts.
+
+### Architecture
+
+```text
+ Admin PowerShell (Bearer token)                 Workers (each own identity/secret)
+            │                                              │
+            ▼                                              ▼
++--------------------------------------------------+   signed HTTPS/HMAC HTTP
+| Controller (FastAPI)                             |◄──────────────┐
+|  Node Registry  •  Identity Auth  •  Trust       |               │
+|  Runtime Manager  •  Task API /api/v1/tasks      |   CPU Worker  │  classification
+|  TaskService/Queue → Execution Runner            |   GPU Worker  │  CUDA embedding
+|  → Scheduler → Execution Dispatcher              |   LLM Worker  │  cloud chat completions
+|  Worker Execution APIs (/challenge,/poll,/start, |               │
+|  /result, /heartbeat)                            |───────────────┘
++--------------------------------------------------+   Poll → Start → Result
+```
+
+Workers pull authorized work; they cannot self-assign tasks. The Controller verifies the worker identity signature, pinned trust version, runtime eligibility, and the execution grant before accepting a result. Every completed or failed execution publishes a `ResultReceipt` bound to the task version and attempt.
+
+### Worker profiles
+
+| Profile | Node type | Handler | Verified capabilities | Interpreter |
+|---|---|---|---|---|
+| CPU | `edge_worker` | `CpuSentimentClassificationHandler` | `classification`, `cpu_compute` | project `.venv` |
+| GPU | `local_gpu` | `GpuEmbeddingHandler` (real CUDA) | `embedding`, `gpu_compute` | CUDA-enabled Python (e.g. `D:\Coding\python.exe`) |
+| Cloud LLM | `cloud_llm` | `CloudLlmHandler` (OpenAI-compatible) | `llm_generation`, `cloud_llm` | project `.venv` |
+
+Startup examples are in `.env.worker.cpu.example`, `.env.worker.gpu.example`, and `.env.worker.cloud-llm.example`; copy each to `.env.worker.cpu`, `.env.worker.gpu`, `.env.worker.cloud-llm` and replace the empty `WORKER_NODE_SECRET`.
+
+### Required Python environments
+
+- **Controller, CPU Worker, Cloud LLM Worker:** project `.venv` from `requirements.txt` (no PyTorch required).
+- **GPU Worker:** CUDA-enabled Python with the packages from `requirements-gpu.txt` (`torch 2.11.0+cu128` / CUDA runtime). The demo script itself runs under `.venv` and receives the GPU interpreter via `--gpu-python`.
+
+### Environment configuration
+
+Generate one unique secret per Worker:
+
+```powershell
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Set the Controller environment (in the shell that starts the Controller). The JSON keys must match the Worker Node IDs and each secret must be unique:
+
+```powershell
+$env:TRUSTROUTE_NODE_SECRETS = '{"demo-cpu-worker":"<cpu-secret>","demo-gpu-worker":"<gpu-secret>","demo-cloud-llm-worker":"<llm-secret>"}'
+$env:TRUSTROUTE_ADMIN_ID = "platform-admin"
+$env:TRUSTROUTE_ADMIN_TOKEN = "<at-least-32-char-random-token>"
+```
+
+Worker identity files (see the examples) contain `WORKER_NODE_ID`, `WORKER_NODE_NAME`, `WORKER_NODE_TYPE`, `WORKER_CONTROLLER_URL`, `WORKER_ENDPOINT`, `WORKER_NODE_SECRET`, heartbeat and timeout settings. For the Cloud LLM Worker, export the provider configuration in that Worker's shell — never in task payloads:
+
+```powershell
+$env:TRUSTROUTE_LLM_BASE_URL = "https://api.example.com/v1"
+$env:TRUSTROUTE_LLM_API_KEY = "<provider-secret>"
+$env:TRUSTROUTE_LLM_MODEL = "provider-model-name"
+$env:TRUSTROUTE_LLM_TIMEOUT_SECONDS = "30"
+$env:TRUSTROUTE_LLM_MAX_OUTPUT_TOKENS = "1024"
+```
+
+### Start the Controller
+
+```powershell
+.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+In another shell:
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/health"
+```
+
+### Start the three Workers
+
+Use three separate PowerShell windows, from the repository root:
+
+```powershell
+# CPU Worker
+.venv\Scripts\python.exe -m scripts.run_worker --profile cpu --env-file .env.worker.cpu
+```
+
+```powershell
+# GPU Worker (must use the CUDA-enabled interpreter)
+D:\Coding\python.exe -m scripts.run_worker --profile gpu --env-file .env.worker.gpu
+```
+
+```powershell
+# Cloud LLM Worker (LLM_* variables exported in this shell)
+.venv\Scripts\python.exe -m scripts.run_worker --profile cloud-llm --env-file .env.worker.cloud-llm
+```
+
+Each Worker registers and heartbeats independently. A Worker whose Handler cannot initialize (missing CUDA/PyTorch, missing Cloud LLM configuration) **exits with code 2 and advertises no capability**; it never silently downgrades to CPU or a fake result.
+
+### Approve trust through the existing administrative API
+
+Workers start with pending trust and cannot receive tasks until approved:
+
+```powershell
+$adminHeaders = @{ Authorization = "Bearer $env:TRUSTROUTE_ADMIN_TOKEN" }
+
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/nodes" |
+  Select-Object @{n="node_id";e={$_.identity.node_id}},
+                @{n="trust";e={$_.trust.status}},
+                @{n="runtime";e={$_.runtime.status}} |
+  Format-Table
+
+$approval = @{
+  expected_version = 0
+  allowed_data_classes = @("public", "internal")
+  expires_at = (Get-Date).ToUniversalTime().AddHours(1).ToString("o")
+  reason = "MVP deployment approval"
+} | ConvertTo-Json
+
+Invoke-RestMethod -Method Post -Headers $adminHeaders -ContentType "application/json" `
+  -Uri "http://127.0.0.1:8000/api/trust/nodes/demo-cpu-worker/approve" -Body $approval
+Invoke-RestMethod -Method Post -Headers $adminHeaders -ContentType "application/json" `
+  -Uri "http://127.0.0.1:8000/api/trust/nodes/demo-gpu-worker/approve" -Body $approval
+Invoke-RestMethod -Method Post -Headers $adminHeaders -ContentType "application/json" `
+  -Uri "http://127.0.0.1:8000/api/trust/nodes/demo-cloud-llm-worker/approve" -Body $approval
+```
+
+`expected_version` is the current `trust.version` shown by the node list (0 for a new node). Trust approval does not bypass Runtime checks: the Worker must also be heartbeat-online.
+
+### Submit tasks (authenticated Task API)
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:TRUSTROUTE_ADMIN_TOKEN" }
+
+$classificationBody = @{
+  task_type = "classification"
+  payload = @{ schema_version = 1; text = "The service is excellent and reliable." }
+} | ConvertTo-Json -Depth 6
+
+$task = Invoke-RestMethod -Method Post -Headers $headers -ContentType "application/json" `
+  -Uri "http://127.0.0.1:8000/api/v1/tasks" -Body $classificationBody
+$task | Select-Object task_id, status, required_capabilities
+```
+
+```powershell
+# Embedding task → GPU Worker
+$embeddingBody = @{
+  task_type = "embedding"
+  payload = @{
+    schema_version = 1
+    texts = @(
+      "TrustRoute AI distributes trusted computing tasks.",
+      "可信计算节点负责执行 AI 推理任务。"
+    )
+  }
+} | ConvertTo-Json -Depth 6
+
+# LLM inference task → Cloud LLM Worker
+$llmBody = @{
+  task_type = "llm_inference"
+  payload = @{
+    schema_version = 1
+    prompt = "Explain how AI compute scheduling works in one sentence."
+    max_tokens = 128
+    temperature = 0.2
+  }
+} | ConvertTo-Json -Depth 6
+```
+
+Poll status, assignment, result, and receipt:
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/tasks/$($task.task_id)" -Headers $headers |
+  Select-Object task_id, status, selected_node_id, error_code
+
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/tasks/$($task.task_id)/attempt" -Headers $headers
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/tasks/$($task.task_id)/result" -Headers $headers
+```
+
+### Task API contract
+
+| Method | Path | Purpose | Key status codes |
+|---|---|---|---|
+| POST | `/api/v1/tasks` | Submit classification / embedding / LLM task | 201 created, 401 admin, 413 oversized, 422 invalid, 503 unavailable |
+| GET | `/api/v1/tasks/{task_id}` | Status, versions, selected Worker, error code | 200, 401, 404 |
+| GET | `/api/v1/tasks/{task_id}/result` | Output plus `ResultReceipt` (terminal tasks) | 200, 401, 404, 409 not terminal |
+| GET | `/api/v1/tasks/{task_id}/attempt` | Attempt, assigned Worker, pinned trust version, receipt | 200, 401, 404 no attempt |
+
+Submission rules:
+
+- `task_type` must be `classification`, `embedding`, or `llm_inference` (`agent_tool` is rejected in this MVP).
+- `payload` must be a JSON object, at most 64 KiB; the whole request body is limited to 256 KiB; malformed or duplicate-key JSON is rejected.
+- `required_capabilities` is optional. When omitted the mandatory set for the type is applied; when supplied it must include the mandatory set: `classification`; `embedding` + `gpu_compute`; `llm_generation` + `cloud_llm`.
+- Responses never echo the payload or expose Worker secrets, signed grants, or admin credentials.
+
+### Automatic routing
+
+| Task type | Mandatory capabilities | Eligible Worker |
+|---|---|---|
+| `classification` | `classification` | CPU |
+| `embedding` | `embedding`, `gpu_compute` | GPU |
+| `llm_inference` | `llm_generation`, `cloud_llm` | Cloud LLM |
+
+Routing uses the Worker's **verified signed capabilities** from its `HandlerRegistry`/`CapabilityPolicy`, not hard-coded IDs. A CPU Worker lacks the embedding and LLM labels, so it can never be selected for those tasks. The GPU and Cloud LLM Workers only publish their capabilities when their Handlers initialize successfully (CUDA/PyTorch available; LLM configuration valid). Workers whose trust is pending/revoked or whose heartbeat is stale are filtered by the existing Trust and Runtime rules and cannot receive new assignments. The integrated test `tests/test_multi_worker_integration.py` demonstrates verified-capability routing, untrusted rejection, offline rejection, and the full HTTP execution chain.
+
+### Expected execution results
+
+- Classification: `label="positive"`, scores with positive/negative term counts.
+- Embedding: `dimensions=384`, one normalized vector per input text, model `paraphrase-multilingual-MiniLM-L12-v2`.
+- LLM inference: provider response `text`, `usage`, and `finish_reason="stop"`; no API key in the output.
+- Every terminal task exposes a `ResultReceipt` such as `status="completed"`, `worker_id`, `attempt_id`, and `task_version=4`.
+
+### One-command integrated demo
+
+The demo starts a real Controller and real Worker subprocesses, registers them, approves trust through the admin Trust API, verifies Runtime ONLINE, submits tasks, and prints selection, progress, results, and receipts. It uses no mocks: without real `TRUSTROUTE_LLM_*` credentials it reports the Cloud LLM profile as skipped instead of faking a completion.
+
+```powershell
+.venv\Scripts\python.exe -m scripts.demo_multi_worker --gpu-python D:\Coding\python.exe
+```
+
+Verified output on the development machine (RTX 5060 Laptop, real CUDA embedding; Cloud LLM skipped because no real provider credentials were configured):
+
+```text
+[TRUST] approved demo-cpu-worker
+[TRUST] approved demo-gpu-worker
+[RUNTIME] demo-cpu-worker: trust=trusted runtime=online capabilities=['classification', 'cpu_compute']
+[RUNTIME] demo-gpu-worker: trust=trusted runtime=online capabilities=['embedding', 'gpu_compute']
+[TASK] submitted classification: ... (required=['classification'])
+[TASK] submitted embedding: ... (required=['embedding', 'gpu_compute'])
+  [classification] selected worker: demo-cpu-worker
+  [classification] result: label=positive scores={'negative': 0, 'positive': 2}
+  [embedding] selected worker: demo-gpu-worker
+  [embedding] result: dimensions=384 vectors=2 model=paraphrase-multilingual-MiniLM-L12-v2
+  [embedding] receipt: status=completed worker=demo-gpu-worker attempt=... task_version=4
+Demo complete: all scheduled tasks reached a terminal state.
+```
+
+Export the real `TRUSTROUTE_LLM_*` variables before running to include the third Cloud LLM task (a real API call).
+
+### Common deployment errors
+
+| Symptom | Likely cause / fix |
+|---|---|
+| 401 on task or trust API | `TRUSTROUTE_ADMIN_ID`/`TRUSTROUTE_ADMIN_TOKEN` are missing or do not match the Controller process environment |
+| Worker registration 401 | Worker Node ID/secret is missing from the Controller `TRUSTROUTE_NODE_SECRETS` JSON. Secrets must be unique 64-hex values. |
+| Task `rejected` with `no_candidates` | No Worker is eligible: trust not approved, trust revoked/expired, stale heartbeat (offline), or missing required capabilities |
+| GPU Worker exits with code 2 | Wrong interpreter or no CUDA: run it with the CUDA-enabled Python and install `requirements-gpu.txt`; `torch.cuda.is_available()` must be true |
+| GPU Worker runtime `degraded` | GPU metrics unavailable (e.g. `nvidia-smi` missing); a `local_gpu` Worker must report GPU utilization and VRAM |
+| First GPU task slow | Embedding model downloads to the Hugging Face cache on first initialization; use `TRUSTROUTE_GPU_MODEL_CACHE` to pre-seed it |
+| Cloud LLM Worker exits with code 2 | `TRUSTROUTE_LLM_BASE_URL`/`API_KEY`/`MODEL` missing or invalid; the Worker fails closed and advertises no LLM capability |
+| LLM task failed (`execution_failed`) | Provider auth/rate-limit/5xx/timeout/malformed response; check the Worker log (no secrets are logged) and provider status |
+| 413/422 on submission | Request body over 256 KiB, payload over 64 KiB, unknown fields, malformed JSON, invalid capability labels, or missing mandatory capabilities |
+| Embedding task stays queued / rejected | GPU Worker not approved/online, or its CUDA capability was not verified because the Handler failed to initialize |
+| Worker repeatedly goes offline | Heartbeat interval/timeout or Controller clock issues; keep `WORKER_HEARTBEAT_INTERVAL` between 1 and 10 and `WORKER_HTTP_TIMEOUT` positive |
+| Port already in use | Start uvicorn on another port and update `WORKER_CONTROLLER_URL` in every Worker identity file |
+
+Remaining MVP limitations: in-memory task state only (no database), no public end-user submission portal/dashboard, no task cancellation API, Cloud LLM requests are single-shot (no retries/streaming/tools), and a Worker identity change requires a Controller restart because registered identities are fixed for the Controller process lifetime. Other production GPU/CUDA providers and LLM agent/tool features remain outside this stage. The Worker continues to require HTTPS for remote Controllers.

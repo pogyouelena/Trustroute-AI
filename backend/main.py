@@ -17,6 +17,7 @@ from backend.api.routes_nodes import (
 from backend.api.routes_runtime import (
     router as runtime_router
 )
+from backend.api.routes_tasks import router as tasks_router
 from backend.api.routes_trust import router as trust_router
 from backend.api.routes_worker import router as worker_router
 
@@ -161,6 +162,7 @@ def create_app(
     app.include_router(runtime_router)
     app.include_router(trust_router)
     app.include_router(worker_router)
+    app.include_router(tasks_router)
 
     return app
 

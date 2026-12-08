@@ -79,6 +79,13 @@ def load_worker_config(
             "local_processing"
         ]
 
+    elif node_type == NodeType.CLOUD_LLM:
+
+        capabilities = [
+            "cloud_llm",
+            "llm_generation"
+        ]
+
     else:
 
         raise ValueError(

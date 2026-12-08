@@ -392,6 +392,41 @@ def test_worker_config(tmp_path):
     assert secret not in repr(config)
 
 
+def test_cloud_llm_worker_config(tmp_path):
+
+    secret = generate_node_secret()
+
+    config_file = tmp_path / ".env.worker.cloud-llm"
+
+    config_file.write_text(
+        "\n".join([
+            "WORKER_NODE_ID=CLOUD-LLM-01",
+            "WORKER_NODE_NAME=Cloud LLM",
+            "WORKER_NODE_TYPE=cloud_llm",
+            "WORKER_CONTROLLER_URL=https://controller.example.com",
+            "WORKER_ENDPOINT=https://cloud-llm-01.example.com",
+            f"WORKER_NODE_SECRET={secret}",
+            "WORKER_GPU_INDEX=0",
+            "WORKER_HEARTBEAT_INTERVAL=5",
+            "WORKER_HTTP_TIMEOUT=5"
+        ]),
+        encoding="utf-8"
+    )
+
+    config = load_worker_config(config_file)
+
+    assert config.identity.node_id == "CLOUD-LLM-01"
+
+    assert config.identity.node_type.value == "cloud_llm"
+
+    assert set(config.identity.capabilities) == {
+        "cloud_llm",
+        "llm_generation",
+    }
+
+    assert secret not in repr(config)
+
+
 # ======================================
 # Test 9: Transport security
 # ======================================
