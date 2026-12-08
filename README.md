@@ -1338,3 +1338,113 @@ The Controller validates transitions and prepares snapshots before writing SQLit
 - Attempt history retention/deletion, receipt reclaim, and SQLite Audit persistence remain future work.
 
 Focused coverage lives in `tests/test_persistence_execution.py`; prior suites remain `tests/test_persistence_tasks.py`, `tests/test_persistence_nodes.py`, and `tests/test_database.py`.
+
+## Atomic Controller recovery & state reconciliation (Stage 4.6.5.2)
+
+Stage 4.6.5.2 adds **repository-level atomic recovery** on top of the existing schema version 1
+tables. It does not migrate or recreate the schema, does not change the TaskCipher, Trust,
+Policy, Scheduler or Worker contracts, and does not add a second execution system.
+
+**Durable recovery is not activated in the production FastAPI lifespan in this stage.** The
+application continues to use the existing Task/Queue startup path. Stage 4.6.5.3 will hydrate
+the Task, Attempt, Receipt and reservation registries together and call this recovery entry point;
+multi-controller support, Worker reconnection/drain, automatic retry/redispatch and reservation
+restoration are not implemented here.
+
+### Recovery entry point and snapshot
+
+`SQLiteRepository.recover_controller_state()` performs one read/validate/reconcile/epoch-rotate
+sequence inside a single `Database.transaction()` and returns a detached
+`ControllerRecoverySnapshot`. The snapshot contains:
+
+- the new `controller_epoch`, `previous_controller_epoch` and `recovered_at`;
+- canonical recovered `TaskRecord` values, valid restorable queue entries, historical
+  `ExecutionAttempt` values and valid historical `ResultReceipt` values;
+- `recovered_queued_task_count`, `failed_interrupted_task_count`,
+  `closed_active_attempt_count`, `preserved_terminal_task_count`,
+  `preserved_receipt_count`, and the sorted `interrupted_worker_ids` that require drain or
+  reconciliation before capacity is reused.
+
+The snapshot holds internal task payload/result models, so its `repr` intentionally exposes only
+counts and identities. Do not serialize the whole object into diagnostics, logs or audit rows.
+
+### Atomic read and validation
+
+All of the following are read and validated inside the same transaction before any recovery
+mutation:
+
+- the singleton `controller_state`, encoded Task requests/results (no plaintext fallback),
+  Task lifecycle metadata, queue entries, Attempt records and Receipt records;
+- Task/queue priority and sequence consistency, safe-queue identity, unique queue entries and
+  no active queue entry for a terminal Task;
+- Task/Attempt/Worker relationships, the selected node and trust version, Attempt timestamps and
+  controller epoch, at most one active Attempt per Task, and legal status transitions;
+- Receipt-to-Attempt and Receipt-to-Task bindings, result digest equality, terminal statuses,
+  Task version, accepted-at/finished-at consistency, encrypted result authentication, and the
+  existing Stage 4.6.4.1 integrity helpers.
+
+Known historical terminal Tasks that have no persisted Attempt or Receipt remain readable;
+recovery never creates synthetic Attempts, Receipts or result digests. Any unexplained terminal
+Task/Attempt state, orphan Receipt, result-bearing Attempt without a valid Receipt, duplicate
+active Attempt, corrupt encrypted data, malformed UUID/timestamp or unknown relationship fails
+closed before the epoch is rotated. Validation failures are reported through the existing typed
+repository errors; the transaction is rolled back.
+
+### Reconciliation state matrix
+
+- **Safe QUEUED Task**: matching queue entry, no attempt/selection/start/finish/result/error
+  evidence. It is restored unchanged, including identity, task version, priority, queue sequence
+  and timestamps.
+- **QUEUED with execution evidence**: the Task becomes `FAILED` with
+  `controller_restart_execution_state_unknown`, its queue entry is removed, and a related active
+  Attempt is closed `CANCELLED`.
+- **FILTERING**: the Task becomes `FAILED` with the restart error code, obsolete queue entries are
+  removed, and related active Attempts are closed.
+- **SCHEDULED + OFFERED Attempt**: the Attempt becomes `CANCELLED`, the Task becomes `FAILED`
+  with the restart error code, no Receipt or result is fabricated, and identity/Worker/selection
+  metadata is preserved.
+- **RUNNING + active Attempt**: the Attempt becomes `CANCELLED` (never `EXPIRED` here), the Task
+  becomes `FAILED` with the restart error code, and the Worker ID is exposed for reconciliation.
+- **Terminal Task + valid Receipt**: already committed terminal Tasks, Attempts and Receipts are
+  preserved exactly, including versions, digests, acceptance timestamps and original epochs.
+- **Legacy restart-failed Task**: a Task already `FAILED` with
+  `controller_restart_execution_state_unknown` is preserved; a remaining active Attempt is closed
+  `CANCELLED` without rewriting the Task version, finish time, error code or result.
+
+Recovery timestamps are UTC-aware and monotonic with respect to the current epoch and existing
+Task/Attempt timestamps, so a clock rollback cannot move `finished_at` or the new epoch backwards.
+A second successful recovery may rotate the epoch again but leaves already reconciled terminal
+Task/Attempt/Receipt records unchanged.
+
+### Failure behavior and commit uncertainty
+
+- Checkpoints exist at recovery transaction boundaries so failures can be injected after reading,
+  after the first active-Attempt close, after the first Task transition, after queue removal,
+  before epoch rotation and after epoch rotation. Any failure rolls back all Task, Attempt, Queue
+  and epoch changes.
+- Recovery does not open nested transactions; calling it inside an existing transaction raises
+  `DatabaseTransactionError` before mutation.
+- If the transaction body completes but the commit outcome cannot be proven,
+  `ControllerRecoveryCommitUncertain` is raised instead of claiming a successful rollback. These
+  flags mark commit uncertainty and require database reopen/validation:
+  `commit_uncertain = True`, `requires_database_reopen = True`. Keep the Controller unavailable
+  until the durable Task, Attempt, Receipt, Queue and `controller_state` rows have been inspected.
+- A successful recovery call rotates the Controller epoch exactly once. The first recovery with
+  no `controller_state` initializes it with `previous_epoch = None`; later calls preserve the
+  immediately previous epoch. Historical Attempt/Receipt epochs are not rewritten.
+
+### Security and scope
+
+- Recovery performs no network/model I/O and does not log, serialize or expose payloads, keys,
+  HMAC material, tokens or authentication headers. Task request/result writes continue to use the
+  encrypted `TaskCipher` path only.
+- Recovery does not prove that a remote Worker has stopped. There is no exactly-once execution
+  guarantee across Controller restarts, no automatic retry of uncertain work, no reservation
+  restoration, no Worker drain/reconnect and no SQLite Audit writes.
+- Single-Controller, one-serialized-SQLite-writer operation is still assumed; multi-controller
+  synchronization and schema migrations beyond version 1 remain out of scope.
+
+Focused coverage lives in `tests/test_controller_recovery.py`; epoch tests remain
+`tests/test_controller_epoch.py`, and the persistence/database suites are
+`tests/test_persistence_tasks.py`, `tests/test_persistence_execution.py` and
+`tests/test_database.py`.

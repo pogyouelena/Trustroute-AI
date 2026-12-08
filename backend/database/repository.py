@@ -12,11 +12,11 @@ import sqlite3
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from backend.core.config import load_database_url
 from backend.database.db import (
@@ -24,6 +24,7 @@ from backend.database.db import (
     Database,
     DatabaseConfigurationError,
     DatabaseError,
+    DatabaseTransactionError,
 )
 from backend.models.execution import (
     AttemptStatus,
@@ -50,6 +51,61 @@ class RepositoryError(DatabaseError):
 
 class RepositoryDataError(RepositoryError):
     """A persisted record is corrupt or incompatible with current models."""
+
+
+class RepositoryControllerStateConflict(RepositoryError):
+    """The requested Controller epoch operation conflicts with stored state."""
+
+
+class ControllerRecoveryError(RepositoryError):
+    """Base class for atomic Controller recovery failures."""
+
+
+class ControllerRecoveryCommitUncertain(
+    ControllerRecoveryError,
+    DatabaseTransactionError,
+):
+    """The recovery commit outcome cannot be proven from this connection.
+
+    The Controller must remain unavailable and reopen/validate the database
+    before any execution services are published.
+    """
+
+    commit_uncertain = True
+    requires_database_reopen = True
+    requires_reopen = True
+    rollback_confirmed = False
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Controller recovery commit outcome is uncertain; "
+            "reopen and validate the database before serving"
+        )
+
+
+CONTROLLER_RESTART_EXECUTION_STATE_UNKNOWN = (
+    "controller_restart_execution_state_unknown"
+)
+
+_RECOVERY_TERMINAL_TASK_STATUSES = frozenset({
+    TaskStatus.COMPLETED,
+    TaskStatus.FAILED,
+    TaskStatus.CANCELLED,
+    TaskStatus.REJECTED,
+})
+_RECOVERY_INTERRUPTED_TASK_STATUSES = frozenset({
+    TaskStatus.FILTERING,
+    TaskStatus.SCHEDULED,
+    TaskStatus.RUNNING,
+})
+_RECOVERY_ACTIVE_ATTEMPT_STATUSES = frozenset({
+    AttemptStatus.OFFERED,
+    AttemptStatus.RUNNING,
+})
+_RECOVERY_RESULT_ATTEMPT_STATUSES = frozenset({
+    AttemptStatus.COMPLETED,
+    AttemptStatus.FAILED,
+})
 
 
 class RepositoryNodeNotFound(RepositoryError):
@@ -156,6 +212,177 @@ class RepositoryDuplicateReceipt(RepositoryError):
 
 class RepositoryResultConflict(RepositoryError):
     """A different digest has already been accepted for this attempt."""
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedControllerState:
+    id: int
+    epoch: UUID
+    started_at: datetime
+    previous_epoch: UUID | None
+
+    def __post_init__(self) -> None:
+        if type(self.id) is not int or self.id != 1:
+            raise RepositoryDataError("Invalid Controller state ID")
+        if not isinstance(self.epoch, UUID):
+            raise RepositoryDataError("Invalid Controller epoch")
+        if self.previous_epoch is not None and not isinstance(
+            self.previous_epoch, UUID,
+        ):
+            raise RepositoryDataError("Invalid previous Controller epoch")
+        if self.epoch == self.previous_epoch:
+            raise RepositoryDataError("Current and previous Controller epochs must differ")
+        if (
+            not isinstance(self.started_at, datetime)
+            or self.started_at.utcoffset() != timedelta(0)
+        ):
+            raise RepositoryDataError("Controller start timestamp must be UTC-aware")
+
+
+@dataclass(frozen=True, slots=True)
+class ControllerRecoverySnapshot:
+    """Detached, validated result of one atomic Controller recovery.
+
+    The snapshot may contain internal task payload models, so its repr is
+    deliberately limited to counts and identities. Do not serialize the entire
+    snapshot into diagnostics or logs.
+    """
+
+    controller_epoch: UUID
+    previous_controller_epoch: UUID | None
+    recovered_at: datetime
+    tasks: tuple[TaskRecord, ...] = field(repr=False)
+    queue_entries: tuple["PersistedQueueEntry", ...] = field(repr=False)
+    attempts: tuple[ExecutionAttempt, ...] = field(repr=False)
+    receipts: tuple[ResultReceipt, ...] = field(repr=False)
+    recovered_queued_task_count: int
+    failed_interrupted_task_count: int
+    closed_active_attempt_count: int
+    preserved_terminal_task_count: int
+    preserved_receipt_count: int
+    interrupted_worker_ids: tuple[str, ...] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.controller_epoch, UUID):
+            raise RepositoryDataError("Invalid recovery Controller epoch")
+        if self.previous_controller_epoch is not None:
+            if not isinstance(self.previous_controller_epoch, UUID):
+                raise RepositoryDataError("Invalid previous recovery epoch")
+            if self.previous_controller_epoch == self.controller_epoch:
+                raise RepositoryDataError(
+                    "Recovery epochs must differ"
+                )
+        if (
+            not isinstance(self.recovered_at, datetime)
+            or self.recovered_at.utcoffset() != timedelta(0)
+        ):
+            raise RepositoryDataError("Recovery timestamp must be UTC-aware")
+
+        for label, values in (
+            ("tasks", self.tasks),
+            ("queue entries", self.queue_entries),
+            ("attempts", self.attempts),
+            ("receipts", self.receipts),
+        ):
+            if not isinstance(values, tuple):
+                raise RepositoryDataError(f"Recovery {label} must be a tuple")
+
+        counts = (
+            self.recovered_queued_task_count,
+            self.failed_interrupted_task_count,
+            self.closed_active_attempt_count,
+            self.preserved_terminal_task_count,
+            self.preserved_receipt_count,
+        )
+        if any(type(count) is not int or count < 0 for count in counts):
+            raise RepositoryDataError("Invalid recovery counts")
+
+        task_ids = [task.task_id for task in self.tasks]
+        if len(set(task_ids)) != len(task_ids):
+            raise RepositoryDataError("Duplicate recovered task")
+        attempt_ids = [attempt.attempt_id for attempt in self.attempts]
+        if len(set(attempt_ids)) != len(attempt_ids):
+            raise RepositoryDataError("Duplicate recovered attempt")
+        if self.recovered_queued_task_count != len(self.queue_entries):
+            raise RepositoryDataError("Recovery queued count is inconsistent")
+        if self.preserved_receipt_count != len(self.receipts):
+            raise RepositoryDataError("Recovery receipt count is inconsistent")
+        if self.failed_interrupted_task_count > len(self.tasks):
+            raise RepositoryDataError("Recovery failed-task count is inconsistent")
+        if self.closed_active_attempt_count > len(self.attempts):
+            raise RepositoryDataError("Recovery attempt count is inconsistent")
+        if self.preserved_terminal_task_count > len(self.tasks):
+            raise RepositoryDataError("Recovery task count is inconsistent")
+
+        task_id_set = set(task_ids)
+        queue_ids = [entry.task_id for entry in self.queue_entries]
+        if (
+            len(set(queue_ids)) != len(queue_ids)
+            or any(task_id not in task_id_set for task_id in queue_ids)
+        ):
+            raise RepositoryDataError("Recovery queue entries are invalid")
+
+        if not isinstance(self.interrupted_worker_ids, tuple):
+            raise RepositoryDataError("Invalid interrupted Worker identities")
+        if self.interrupted_worker_ids != tuple(sorted(set(
+            self.interrupted_worker_ids
+        ))):
+            raise RepositoryDataError("Invalid interrupted Worker ordering")
+        if any(
+            not isinstance(worker_id, str) or not worker_id
+            for worker_id in self.interrupted_worker_ids
+        ):
+            raise RepositoryDataError("Invalid interrupted Worker identity")
+
+    @property
+    def recovered_tasks(self) -> tuple[TaskRecord, ...]:
+        return self.tasks
+
+    @property
+    def valid_queue_entries(self) -> tuple["PersistedQueueEntry", ...]:
+        return self.queue_entries
+
+    @property
+    def historical_attempts(self) -> tuple[ExecutionAttempt, ...]:
+        return self.attempts
+
+    @property
+    def historical_receipts(self) -> tuple[ResultReceipt, ...]:
+        return self.receipts
+
+    @property
+    def current_epoch(self) -> UUID:
+        return self.controller_epoch
+
+    @property
+    def interrupted_workers(self) -> tuple[str, ...]:
+        return self.interrupted_worker_ids
+
+    @property
+    def workers_to_drain(self) -> tuple[str, ...]:
+        return self.interrupted_worker_ids
+
+    def __repr__(self) -> str:
+        return (
+            "ControllerRecoverySnapshot("
+            f"epoch={self.controller_epoch}, "
+            f"previous_epoch={self.previous_controller_epoch}, "
+            f"recovered_at={self.recovered_at.isoformat()}, "
+            f"tasks={len(self.tasks)}, "
+            f"queued={len(self.queue_entries)}, "
+            f"attempts={len(self.attempts)}, "
+            f"receipts={len(self.receipts)}, "
+            f"workers={len(self.interrupted_worker_ids)})"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _RecoveryPlan:
+    tasks_to_fail: tuple[TaskRecord, ...]
+    attempts_to_close: tuple[ExecutionAttempt, ...]
+    safe_queue_entries: tuple["PersistedQueueEntry", ...]
+    interrupted_worker_ids: tuple[str, ...]
+    preserved_terminal_task_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +540,621 @@ class SQLiteRepository:
         parameters: Sequence[Any] | Mapping[str, Any] = (),
     ) -> list[tuple[Any, ...]]:
         return self._database.fetchall(sql, parameters)
+
+    # =========================================
+    # Controller epoch persistence (Stage 4.6.5.1)
+    # =========================================
+
+    def get_controller_state(self) -> PersistedControllerState | None:
+        """Read the validated singleton, or None before the first epoch."""
+        try:
+            column_info = self.fetchall("PRAGMA table_info(controller_state)")
+            columns = {
+                name: (declared_type.upper(), not_null, primary_key)
+                for _, name, declared_type, not_null, _, primary_key in column_info
+            }
+            if (
+                columns.get("id") not in {("INTEGER", 0, 1), ("INTEGER", 1, 1)}
+                or columns.get("epoch") != ("TEXT", 1, 0)
+                or columns.get("started_at") != ("TEXT", 1, 0)
+                or columns.get("previous_epoch") != ("TEXT", 0, 0)
+            ):
+                raise RepositoryDataError("Incompatible Controller state schema")
+            # Do not filter by ID. An invalid singleton must not look like an empty table.
+            rows = self.fetchall(
+                "SELECT id, epoch, started_at, previous_epoch FROM controller_state LIMIT 2"
+            )
+        except sqlite3.Error:
+            raise RepositoryError("Unable to read Controller state") from None
+
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise RepositoryDataError("Multiple persisted Controller state records")
+        state_id, epoch, started_at, previous_epoch = rows[0]
+        if not isinstance(epoch, str) or (
+            previous_epoch is not None and not isinstance(previous_epoch, str)
+        ):
+            raise RepositoryDataError("Invalid persisted Controller epoch")
+        try:
+            current_uuid = UUID(epoch)
+            previous_uuid = UUID(previous_epoch) if previous_epoch is not None else None
+            timestamp = datetime.fromisoformat(started_at)
+        except (TypeError, ValueError):
+            raise RepositoryDataError("Invalid persisted Controller state") from None
+        return PersistedControllerState(state_id, current_uuid, timestamp, previous_uuid)
+
+    def get_controller_epoch(self) -> UUID | None:
+        state = self.get_controller_state()
+        return state.epoch if state is not None else None
+
+    def get_previous_controller_epoch(self) -> UUID | None:
+        state = self.get_controller_state()
+        return state.previous_epoch if state is not None else None
+
+    def initialize_controller_epoch(self) -> PersistedControllerState:
+        """Persist the first epoch. An existing state is a conflict."""
+        with self.transaction():
+            return self._advance_controller_epoch(initialize=True)
+
+    def rotate_controller_epoch(self) -> PersistedControllerState:
+        """Replace the current epoch, retaining it as the previous epoch."""
+        with self.transaction():
+            return self._advance_controller_epoch(initialize=False)
+
+    def _advance_controller_epoch(
+        self,
+        *,
+        initialize: bool,
+        started_at: datetime | None = None,
+    ) -> PersistedControllerState:
+        """Write an epoch inside the caller's transaction without committing it."""
+        if not self._database.in_transaction:
+            raise DatabaseTransactionError("Controller epoch writes require an active transaction")
+        if started_at is None:
+            epoch_started_at = datetime.now(timezone.utc)
+        else:
+            if (
+                not isinstance(started_at, datetime)
+                or started_at.utcoffset() is None
+            ):
+                raise RepositoryDataError(
+                    "Controller epoch timestamp must be timezone-aware"
+                )
+            epoch_started_at = started_at.astimezone(timezone.utc)
+        current = self.get_controller_state()
+        if initialize and current is not None:
+            raise RepositoryControllerStateConflict("Controller epoch is already initialized")
+        if not initialize and current is None:
+            raise RepositoryControllerStateConflict("Controller epoch is not initialized")
+
+        epoch = uuid4()
+        if current is not None and epoch in {current.epoch, current.previous_epoch}:
+            raise RepositoryControllerStateConflict("Generated Controller epoch already exists")
+        state = PersistedControllerState(
+            id=1,
+            epoch=epoch,
+            started_at=epoch_started_at,
+            previous_epoch=current.epoch if current is not None else None,
+        )
+        try:
+            if current is None:
+                cursor = self.execute(
+                    "INSERT INTO controller_state (id, epoch, started_at, previous_epoch) "
+                    "VALUES (1, ?, ?, NULL)",
+                    (str(state.epoch), _utc_timestamp(state.started_at)),
+                )
+            else:
+                cursor = self.execute(
+                    "UPDATE controller_state SET epoch = ?, started_at = ?, previous_epoch = ? "
+                    "WHERE id = 1",
+                    (str(state.epoch), _utc_timestamp(state.started_at), str(current.epoch)),
+                )
+        except sqlite3.Error:
+            raise RepositoryError("Unable to persist Controller state") from None
+        if cursor.rowcount != 1:
+            raise RepositoryControllerStateConflict("Controller epoch write did not affect one row")
+        return state
+
+    # =========================================
+    # Atomic Controller recovery (Stage 4.6.5.2)
+    # =========================================
+
+    def recover_controller_state(self) -> ControllerRecoverySnapshot:
+        """Run one atomic Controller recovery and return a detached snapshot.
+
+        The whole read/validate/reconcile/epoch-rotate sequence is one SQLite
+        transaction. Nothing is published to in-memory registries here. A
+        commit failure is reported as ``ControllerRecoveryCommitUncertain``
+        rather than being treated as a confirmed rollback.
+        """
+
+        if self._database.in_transaction:
+            raise DatabaseTransactionError(
+                "Controller recovery requires a top-level transaction"
+            )
+        body_completed = False
+        try:
+            with self.transaction():
+                snapshot = self._recover_controller_state_in_transaction()
+                body_completed = True
+        except DatabaseTransactionError:
+            if body_completed:
+                raise ControllerRecoveryCommitUncertain() from None
+            raise
+        return snapshot
+
+    def _recovery_checkpoint(self, stage: str) -> None:
+        """Fault-injection seam inside the recovery transaction."""
+        return None
+
+    def _recover_controller_state_in_transaction(
+        self,
+    ) -> ControllerRecoverySnapshot:
+        if not self._database.in_transaction:
+            raise DatabaseTransactionError(
+                "Controller recovery must run inside a transaction"
+            )
+
+        controller_state = self.get_controller_state()
+        tasks = self.load_tasks()
+        queue_entries = self.load_pending_queue()
+        attempts = self.load_attempts()
+        receipts = self.list_receipts()
+        try:
+            node_ids = {
+                row[0] for row in self.fetchall("SELECT node_id FROM nodes")
+            }
+        except sqlite3.Error:
+            raise RepositoryError("Unable to read persisted Workers") from None
+
+        self._recovery_checkpoint("after_read")
+
+        plan = self._plan_controller_recovery(
+            tasks=tasks,
+            queue_entries=queue_entries,
+            attempts=attempts,
+            receipts=receipts,
+            node_ids=node_ids,
+        )
+        recovery_at = self._recovery_timestamp(
+            controller_state=controller_state,
+            tasks=tasks,
+            attempts=attempts,
+        )
+
+        mutated_tasks = {
+            task.task_id: task for task in tasks
+        }
+        mutated_attempts = {
+            attempt.attempt_id: attempt for attempt in attempts
+        }
+        closed_attempt_count = 0
+        first_attempt_closed = False
+
+        for active_attempt in plan.attempts_to_close:
+            try:
+                cancelled = active_attempt.with_updates(
+                    status=AttemptStatus.CANCELLED,
+                    finished_at=recovery_at,
+                )
+            except ValueError:
+                raise RepositoryDataError(
+                    "Interrupted attempt cannot be closed safely"
+                ) from None
+            self._update_attempt_row(
+                cancelled, expected_status=active_attempt.status,
+            )
+            mutated_attempts[cancelled.attempt_id] = cancelled
+            closed_attempt_count += 1
+            if not first_attempt_closed:
+                self._recovery_checkpoint("after_first_attempt_close")
+                first_attempt_closed = True
+
+        failed_task_count = 0
+        first_task_failed = False
+        for interrupted_task in plan.tasks_to_fail:
+            try:
+                failed = interrupted_task.with_updates(
+                    status=TaskStatus.FAILED,
+                    error_code=CONTROLLER_RESTART_EXECUTION_STATE_UNKNOWN,
+                    finished_at=recovery_at,
+                    updated_at=recovery_at,
+                    task_version=interrupted_task.task_version + 1,
+                )
+            except ValueError:
+                raise RepositoryDataError(
+                    "Interrupted task cannot be transitioned to FAILED"
+                ) from None
+            self._write_task_update(
+                failed,
+                expected_version=interrupted_task.task_version,
+                remove_queue_entry=True,
+            )
+            mutated_tasks[failed.task_id] = failed
+            failed_task_count += 1
+            if not first_task_failed:
+                self._recovery_checkpoint("after_first_task_update")
+                first_task_failed = True
+
+        self._recovery_checkpoint("after_queue_removal")
+        self._recovery_checkpoint("before_epoch_rotation")
+
+        controller_state = self._advance_controller_epoch(
+            initialize=controller_state is None,
+            started_at=recovery_at,
+        )
+        self._recovery_checkpoint("after_epoch_rotation")
+
+        snapshot = ControllerRecoverySnapshot(
+            controller_epoch=controller_state.epoch,
+            previous_controller_epoch=controller_state.previous_epoch,
+            recovered_at=recovery_at,
+            tasks=tuple(
+                mutated_tasks[task.task_id].model_copy(deep=True)
+                for task in tasks
+            ),
+            queue_entries=plan.safe_queue_entries,
+            attempts=tuple(
+                mutated_attempts[attempt.attempt_id].model_copy(deep=True)
+                for attempt in attempts
+            ),
+            receipts=tuple(
+                receipt.model_copy(deep=True) for receipt in receipts
+            ),
+            recovered_queued_task_count=len(plan.safe_queue_entries),
+            failed_interrupted_task_count=failed_task_count,
+            closed_active_attempt_count=closed_attempt_count,
+            preserved_terminal_task_count=(
+                plan.preserved_terminal_task_count
+            ),
+            preserved_receipt_count=len(receipts),
+            interrupted_worker_ids=plan.interrupted_worker_ids,
+        )
+        return snapshot
+
+    def _plan_controller_recovery(
+        self,
+        *,
+        tasks: Sequence[TaskRecord],
+        queue_entries: Sequence[PersistedQueueEntry],
+        attempts: Sequence[ExecutionAttempt],
+        receipts: Sequence[ResultReceipt],
+        node_ids: set[str],
+    ) -> _RecoveryPlan:
+        task_by_id: dict[str, TaskRecord] = {}
+        for task in tasks:
+            if task.task_id in task_by_id:
+                raise RepositoryDataError("Duplicate persisted task")
+            task_by_id[task.task_id] = task
+            self._validate_recovery_task(task, node_ids)
+
+        attempt_by_id: dict[UUID, ExecutionAttempt] = {}
+        attempts_by_task: dict[str, list[ExecutionAttempt]] = {}
+        for attempt in attempts:
+            if attempt.attempt_id in attempt_by_id:
+                raise RepositoryDataError("Duplicate persisted attempt")
+            task = task_by_id.get(attempt.task_id)
+            if task is None:
+                raise RepositoryDataError(
+                    "Persisted attempt references a missing task"
+                )
+            if attempt.worker_id not in node_ids:
+                raise RepositoryDataError(
+                    "Persisted attempt references an unknown Worker"
+                )
+            attempt_by_id[attempt.attempt_id] = attempt
+            attempts_by_task.setdefault(attempt.task_id, []).append(attempt)
+
+        receipt_by_attempt: dict[UUID, ResultReceipt] = {}
+        for receipt in receipts:
+            if receipt.attempt_id in receipt_by_attempt:
+                raise RepositoryDataError("Duplicate persisted receipt")
+            attempt = attempt_by_id.get(receipt.attempt_id)
+            if attempt is None:
+                raise RepositoryDataError(
+                    "Persisted receipt references a missing attempt"
+                )
+            task = task_by_id.get(attempt.task_id)
+            if task is None:
+                raise RepositoryDataError(
+                    "Persisted receipt references a missing task"
+                )
+            self._validate_receipt_attempt_binding(receipt, attempt)
+            self._validate_receipt_task_binding(receipt, attempt, task)
+            receipt_by_attempt[receipt.attempt_id] = receipt
+
+        for attempt in attempts:
+            if (
+                attempt.status in _RECOVERY_RESULT_ATTEMPT_STATUSES
+                and attempt.attempt_id not in receipt_by_attempt
+            ):
+                raise RepositoryDataError(
+                    "Result-bearing attempt has no accepted receipt"
+                )
+
+        queue_by_task: dict[str, PersistedQueueEntry] = {}
+        queue_sequences: set[int] = set()
+        for entry in queue_entries:
+            if entry.task_id in queue_by_task:
+                raise RepositoryDataError("Duplicate persisted queue task")
+            if entry.sequence in queue_sequences:
+                raise RepositoryDataError("Duplicate persisted queue sequence")
+            task = task_by_id.get(entry.task_id)
+            if task is None:
+                raise RepositoryDataError(
+                    "Persisted queue entry references a missing task"
+                )
+            if entry.priority != task.request.priority:
+                raise RepositoryDataError(
+                    "Persisted queue priority disagrees with task priority"
+                )
+            queue_by_task[entry.task_id] = entry
+            queue_sequences.add(entry.sequence)
+
+        tasks_to_fail: list[TaskRecord] = []
+        attempts_to_close: list[ExecutionAttempt] = []
+        safe_queued_ids: set[str] = set()
+        interrupted_workers: set[str] = set()
+        preserved_terminal_task_count = 0
+
+        for task in tasks:
+            task_attempts = tuple(
+                attempts_by_task.get(task.task_id, ())
+            )
+            active_attempts = tuple(
+                attempt for attempt in task_attempts
+                if attempt.status in _RECOVERY_ACTIVE_ATTEMPT_STATUSES
+            )
+            terminal_attempts = tuple(
+                attempt for attempt in task_attempts
+                if attempt.status not in _RECOVERY_ACTIVE_ATTEMPT_STATUSES
+            )
+            if len(active_attempts) > 1:
+                raise RepositoryDataError(
+                    "Task has multiple active attempts"
+                )
+            for attempt in task_attempts:
+                if task.selected_node_id is not None:
+                    self._validate_attempt_task_binding(attempt, task)
+                elif task.status not in {TaskStatus.QUEUED, TaskStatus.FILTERING}:
+                    raise RepositoryDataError(
+                        "Attempt relationship is inconsistent with the task"
+                    )
+
+            if task.status in _RECOVERY_TERMINAL_TASK_STATUSES:
+                preserved_terminal_task_count += 1
+                if active_attempts:
+                    if not (
+                        task.status is TaskStatus.FAILED
+                        and task.error_code
+                        == CONTROLLER_RESTART_EXECUTION_STATE_UNKNOWN
+                    ):
+                        raise RepositoryDataError(
+                            "Terminal task has an unexplained active attempt"
+                        )
+                    if terminal_attempts:
+                        raise RepositoryDataError(
+                            "Terminal task mixes active and terminal attempts"
+                        )
+                    attempt = active_attempts[0]
+                    attempts_to_close.append(attempt)
+                    if attempt.status is AttemptStatus.RUNNING:
+                        interrupted_workers.add(attempt.worker_id)
+                for attempt in terminal_attempts:
+                    self._validate_recovery_terminal_attempt_pair(
+                        attempt, task,
+                    )
+                continue
+
+            if terminal_attempts:
+                raise RepositoryDataError(
+                    "Active task has an unexplained terminal attempt"
+                )
+
+            if task.status is TaskStatus.QUEUED:
+                if self._task_has_recovery_evidence(task, task_attempts):
+                    tasks_to_fail.append(task)
+                    if active_attempts:
+                        attempts_to_close.append(active_attempts[0])
+                        if active_attempts[0].status is AttemptStatus.RUNNING:
+                            interrupted_workers.add(
+                                active_attempts[0].worker_id
+                            )
+                else:
+                    if task.task_id not in queue_by_task:
+                        raise RepositoryDataError(
+                            "Queued task is missing its persisted queue entry"
+                        )
+                    safe_queued_ids.add(task.task_id)
+                continue
+
+            if task.status in {TaskStatus.SCHEDULED, TaskStatus.RUNNING}:
+                if task.selected_node_id is None:
+                    raise RepositoryDataError(
+                        "Scheduled/running task is missing its selection"
+                    )
+                if (
+                    task.status is TaskStatus.SCHEDULED
+                    and active_attempts
+                    and active_attempts[0].status is not AttemptStatus.OFFERED
+                ):
+                    raise RepositoryDataError(
+                        "Scheduled task has a non-OFFERED active attempt"
+                    )
+                if (
+                    task.status is TaskStatus.RUNNING
+                    and active_attempts
+                    and active_attempts[0].status is not AttemptStatus.RUNNING
+                ):
+                    raise RepositoryDataError(
+                        "Running task has a non-RUNNING active attempt"
+                    )
+
+            if active_attempts:
+                attempts_to_close.append(active_attempts[0])
+                if active_attempts[0].status is AttemptStatus.RUNNING:
+                    interrupted_workers.add(
+                        active_attempts[0].worker_id
+                    )
+            tasks_to_fail.append(task)
+
+        for entry in queue_entries:
+            task = task_by_id[entry.task_id]
+            if task.status in _RECOVERY_TERMINAL_TASK_STATUSES:
+                raise RepositoryDataError(
+                    "Terminal task has an active queue entry"
+                )
+
+        safe_queue_entries = tuple(
+            entry for entry in queue_entries
+            if entry.task_id in safe_queued_ids
+        )
+        if len(safe_queue_entries) != len(safe_queued_ids):
+            raise RepositoryDataError(
+                "Recovered queued task count is inconsistent"
+            )
+
+        return _RecoveryPlan(
+            tasks_to_fail=tuple(tasks_to_fail),
+            attempts_to_close=tuple(attempts_to_close),
+            safe_queue_entries=safe_queue_entries,
+            interrupted_worker_ids=tuple(sorted(interrupted_workers)),
+            preserved_terminal_task_count=preserved_terminal_task_count,
+        )
+
+    def _validate_recovery_task(
+        self,
+        task: TaskRecord,
+        node_ids: set[str],
+    ) -> None:
+        if task.updated_at < task.created_at:
+            raise RepositoryDataError("Task updated_at precedes created_at")
+        if task.started_at is not None and task.started_at < task.created_at:
+            raise RepositoryDataError("Task started_at precedes created_at")
+        if task.finished_at is not None:
+            lower_bound = task.started_at or task.created_at
+            if task.finished_at < lower_bound:
+                raise RepositoryDataError(
+                    "Task finished_at precedes its lifecycle start"
+                )
+        if (
+            task.selected_node_id is not None
+            and task.selected_node_id not in node_ids
+        ):
+            raise RepositoryDataError(
+                "Task references an unknown selected Worker"
+            )
+        if (
+            task.status in _RECOVERY_TERMINAL_TASK_STATUSES
+            and task.finished_at is None
+        ):
+            raise RepositoryDataError(
+                "Terminal task is missing its finish timestamp"
+            )
+        if task.status is TaskStatus.RUNNING and task.started_at is None:
+            raise RepositoryDataError(
+                "Running task is missing its start timestamp"
+            )
+
+        if task.result is not None:
+            if task.result.status not in {
+                TaskStatus.COMPLETED, TaskStatus.FAILED,
+            }:
+                raise RepositoryDataError(
+                    "Task result has an invalid terminal status"
+                )
+            if task.status is TaskStatus.COMPLETED and (
+                task.result.status is not TaskStatus.COMPLETED
+                or task.result.success is not True
+            ):
+                raise RepositoryDataError(
+                    "Completed task result is inconsistent"
+                )
+            if task.status is TaskStatus.FAILED and (
+                task.result.status is not TaskStatus.FAILED
+                or task.result.success is not False
+            ):
+                raise RepositoryDataError(
+                    "Failed task result is inconsistent"
+                )
+            if task.status in {
+                TaskStatus.CANCELLED, TaskStatus.REJECTED,
+            }:
+                raise RepositoryDataError(
+                    "Cancelled/rejected task cannot retain a result"
+                )
+
+    def _validate_recovery_terminal_attempt_pair(
+        self,
+        attempt: ExecutionAttempt,
+        task: TaskRecord,
+    ) -> None:
+        self._validate_attempt_task_binding(attempt, task)
+        if attempt.status in _RECOVERY_RESULT_ATTEMPT_STATUSES:
+            if task.status.value != attempt.status.value:
+                raise RepositoryDataError(
+                    "Terminal attempt and task status disagree"
+                )
+            return
+        if attempt.status is AttemptStatus.CANCELLED:
+            if task.status is TaskStatus.CANCELLED:
+                return
+            if (
+                task.status is TaskStatus.FAILED
+                and task.error_code
+                == CONTROLLER_RESTART_EXECUTION_STATE_UNKNOWN
+            ):
+                return
+            raise RepositoryDataError(
+                "Cancelled attempt and task status disagree"
+            )
+        if attempt.status is AttemptStatus.EXPIRED:
+            if task.status is not TaskStatus.FAILED:
+                raise RepositoryDataError(
+                    "Expired attempt and task status disagree"
+                )
+            return
+        raise RepositoryDataError(
+            "Unknown terminal attempt lifecycle state"
+        )
+
+    @staticmethod
+    def _task_has_recovery_evidence(
+        task: TaskRecord,
+        attempts: Sequence[ExecutionAttempt],
+    ) -> bool:
+        return bool(attempts) or any((
+            task.selected_node_id is not None,
+            task.started_at is not None,
+            task.finished_at is not None,
+            task.result is not None,
+            task.error_code is not None,
+        ))
+
+    @staticmethod
+    def _recovery_timestamp(
+        *,
+        controller_state: PersistedControllerState | None,
+        tasks: Sequence[TaskRecord],
+        attempts: Sequence[ExecutionAttempt],
+    ) -> datetime:
+        candidates = [datetime.now(timezone.utc)]
+        if controller_state is not None:
+            candidates.append(controller_state.started_at)
+        for task in tasks:
+            candidates.extend((
+                task.created_at, task.updated_at,
+                *([task.started_at] if task.started_at is not None else []),
+                *([task.finished_at] if task.finished_at is not None else []),
+            ))
+        for attempt in attempts:
+            candidates.extend((
+                attempt.created_at,
+                *([attempt.started_at] if attempt.started_at is not None else []),
+                *([attempt.finished_at] if attempt.finished_at is not None else []),
+            ))
+        return max(candidates).astimezone(timezone.utc)
 
     # ==================================
     # Node persistence (Stage 4.6.2)
