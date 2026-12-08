@@ -269,8 +269,15 @@ class NodeRegistry:
     ) -> None:
         """Run a bounded internal authorization against a fresh snapshot.
 
-        The callback runs with the node's trust lock held and can commit an
-        in-memory grant. It must avoid I/O and reentry into trust operations.
+        The callback runs with the node's trust lock held. The Dispatcher may
+        commit the grant in memory and perform a short SQLite transaction before
+        releasing the lock. A concurrent revocation can only take effect before
+        the check or after publication of the grant. The callback must avoid
+        network or model work and reentry into trust operations.
+
+        Start holds AttemptRegistry coordination before entering this method.
+        The callback acquires TaskService and the per-task lock before SQLite.
+        Repository transactions do not acquire application locks.
         """
         with self._lock:
             trust_lock = self._trust_locks.get(node_id)

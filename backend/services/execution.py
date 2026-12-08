@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from uuid import UUID
 
+from backend.database.repository import RepositoryDataError, SQLiteRepository
 from backend.models.execution import (
     AttemptStatus,
     ExecutionAttempt,
@@ -36,6 +37,7 @@ from backend.services.attempt_registry import (
     AttemptExpired,
     AttemptRegistry,
     ExecutionAttemptError,
+    ExecutionPublicationError,
     ResultConflict,
 )
 from backend.services.resource_reservations import (
@@ -70,8 +72,8 @@ class ExecutionDispatcher:
     """Coordinate execution operations through a shared AttemptRegistry lock.
 
     TaskService owns task CAS updates under that guard. Start also holds the
-    selected node's trust lock through both publications. Scoring and execution
-    run outside the coordination lock.
+    selected node's trust lock through the short SQLite transaction and both
+    publications. Scoring and Worker execution run outside those locks.
     """
 
     def __init__(
@@ -87,15 +89,28 @@ class ExecutionDispatcher:
         attempt_ttl: timedelta = timedelta(minutes=5),
         policy_engine: PolicyEngine | None = None,
         resource_reservations: ResourceReservationRegistry | None = None,
+        repository: SQLiteRepository | None = None,
     ):
         if attempt_ttl <= timedelta(0):
             raise ValueError("attempt_ttl must be positive")
+        if repository is not None and not isinstance(repository, SQLiteRepository):
+            raise TypeError("repository must be a SQLiteRepository")
+        if repository is not None and attempt_registry.repository is not None:
+            if repository is not attempt_registry.repository:
+                raise ValueError(
+                    "ExecutionDispatcher and AttemptRegistry repositories differ"
+                )
         self._tasks = task_service
         self._nodes = node_registry
         self._scheduler = scheduler_engine
         self._scorer = scheduler_scorer
         self._router = scheduler_router
         self._attempts = attempt_registry
+        self._repository = (
+            repository
+            if repository is not None
+            else attempt_registry.repository
+        )
         self._clock = clock
         self._attempt_ttl = attempt_ttl
         self._policy = (
@@ -118,7 +133,8 @@ class ExecutionDispatcher:
         coordination lock, so concurrent scheduling calls cannot overcommit a
         Worker's available resources.
         """
-        task = self._tasks.claim_next_task()
+        with self._attempts.coordination():
+            task = self._tasks.claim_next_task()
         if task is None:
             return None
 
@@ -169,20 +185,55 @@ class ExecutionDispatcher:
                     self._reserve_attempt(attempt, task.request, now)
                     reserved = True
 
-                    def schedule() -> None:
-                        nonlocal task
-                        task = self._transition_execution_task(
-                            task.task_id, task.task_version, TaskStatus.SCHEDULED,
-                            selected_node_id=attempt.worker_id,
-                            selected_trust_version=attempt.selected_trust_version,
-                        )
+                    if self._repository is None:
+                        def schedule() -> None:
+                            nonlocal task
+                            task = self._transition_execution_task(
+                                task.task_id, task.task_version, TaskStatus.SCHEDULED,
+                                selected_node_id=attempt.worker_id,
+                                selected_trust_version=attempt.selected_trust_version,
+                            )
 
-                    self._attempts.create_attempt(attempt, commit=schedule)
+                        self._attempts.create_attempt(attempt, commit=schedule)
+                    else:
+                        def persist_schedule(commit, candidate: ExecutionAttempt) -> None:
+                            nonlocal task
+                            expected_version = task.task_version
+
+                            def write(updated_task: TaskRecord) -> None:
+                                commit(
+                                    self._repository.save_attempt_with_task,
+                                    candidate,
+                                    updated_task,
+                                    expected_task_version=expected_version,
+                                )
+
+                            task = self._transition_execution_task(
+                                task.task_id,
+                                expected_version,
+                                TaskStatus.SCHEDULED,
+                                selected_node_id=candidate.worker_id,
+                                selected_trust_version=(
+                                    candidate.selected_trust_version
+                                ),
+                                persistence=write,
+                            )
+
+                        self._persist_attempt(
+                            partial(self._attempts.create_attempt, attempt),
+                            persist_schedule,
+                            previous_status=None,
+                        )
+                except ExecutionPublicationError:
+                    # A durable offer may still own this capacity.
+                    raise
                 except Exception:
                     if reserved:
                         self._reservations.release(attempt.attempt_id)
                     raise
                 return task
+        except ExecutionPublicationError:
+            raise
         except Exception:
             # If another caller already cancelled the task, its decision wins.
             with self._attempts.coordination():
@@ -196,6 +247,38 @@ class ExecutionDispatcher:
                     except TaskVersionConflict:
                         if self._tasks.get_task(task.task_id).status is TaskStatus.FILTERING:
                             raise
+            raise
+
+    def _persist_attempt(self, mutate, persist, *, previous_status: AttemptStatus | None):
+        """Run the durable write and publication under the coordination lock."""
+        committed_or_uncertain = False
+
+        def commit(operation, candidate: ExecutionAttempt, /, *args, **kwargs):
+            nonlocal committed_or_uncertain
+            try:
+                result = operation(candidate, *args, **kwargs)
+            except Exception:
+                # A failure at the write boundary may occur after SQLite commits.
+                # Attempt status always changes in these transactions.
+                try:
+                    durable = self._repository.get_attempt(candidate.attempt_id)
+                    durable_status = durable.status if durable is not None else None
+                    committed_or_uncertain = durable_status is not previous_status
+                except Exception:
+                    committed_or_uncertain = True
+                raise
+            committed_or_uncertain = True
+            return result
+
+        try:
+            return mutate(persist=partial(persist, commit))
+        except BaseException as error:
+            if committed_or_uncertain:
+                self._attempts._mark_publication_failed()
+                if isinstance(error, Exception):
+                    raise ExecutionPublicationError(
+                        "Execution persistence requires reconciliation"
+                    ) from None
             raise
 
     @staticmethod
@@ -402,8 +485,15 @@ class ExecutionDispatcher:
                 raise ExecutionDenied("controller_epoch_mismatch")
             if attempt.status is AttemptStatus.EXPIRED:
                 raise AttemptExpired("Execution attempt expired")
-            task = self._tasks._get_published_task(task_id) if wire else self._tasks.get_task(task_id)
-            if task.status is not TaskStatus.SCHEDULED or attempt.status is not AttemptStatus.OFFERED:
+            task = (
+                self._tasks._get_published_task(task_id)
+                if wire
+                else self._tasks.get_task(task_id)
+            )
+            if (
+                task.status is not TaskStatus.SCHEDULED
+                or attempt.status is not AttemptStatus.OFFERED
+            ):
                 raise ExecutionDenied("attempt_not_offered")
             if not self._selection_matches(task, attempt):
                 raise ExecutionDenied("selection_mismatch")
@@ -476,10 +566,41 @@ class ExecutionDispatcher:
             raise wire_error
 
         transition = self._publish_execution_transition if wire else self._transition_execution_task
-        self._attempts.start_attempt(
-            attempt.attempt_id, now,
-            commit=partial(transition, task.task_id, task.task_version, TaskStatus.RUNNING),
-        )
+        if self._repository is None:
+            self._attempts.start_attempt(
+                attempt.attempt_id, now,
+                commit=partial(
+                    transition,
+                    task.task_id,
+                    task.task_version,
+                    TaskStatus.RUNNING,
+                ),
+            )
+        else:
+            def persist_start(commit, candidate: ExecutionAttempt) -> None:
+                expected_version = task.task_version
+
+                def write(updated_task: TaskRecord) -> None:
+                    commit(
+                        self._repository.start_attempt_with_task,
+                        candidate,
+                        updated_task,
+                        expected_task_version=expected_version,
+                        expected_attempt_status=AttemptStatus.OFFERED,
+                    )
+
+                transition(
+                    task.task_id,
+                    expected_version,
+                    TaskStatus.RUNNING,
+                    persistence=write,
+                )
+
+            self._persist_attempt(
+                partial(self._attempts.start_attempt, attempt.attempt_id, now),
+                persist_start,
+                previous_status=attempt.status,
+            )
 
     def submit_result(self, worker_id: str, response: ExecutionResponse) -> ResultReceipt:
         """Accept a validated result from an already identified internal caller."""
@@ -496,7 +617,13 @@ class ExecutionDispatcher:
             if accepted is not None:
                 if accepted.result_digest != digest:
                     raise ResultConflict("The attempt already has a different result")
-                self._reservations.release(attempt.attempt_id)
+                if self._repository is not None:
+                    durable = self._repository.get_committed_result(attempt.attempt_id)
+                    current_task = self._tasks.get_task(attempt.task_id)
+                    if durable != (accepted, attempt, current_task):
+                        raise RepositoryDataError("Cached and durable execution results differ")
+                if self._reservations.get(attempt.attempt_id) is not None:
+                    self._reservations.release(attempt.attempt_id)
                 return accepted
 
             task = self._tasks.get_task(attempt.task_id)
@@ -529,34 +656,109 @@ class ExecutionDispatcher:
                 result_digest=digest,
                 accepted_at=now,
             )
-            finalized = self._attempts.finalize_result(
-                receipt,
-                commit=partial(
-                    self._transition_execution_task, task.task_id, task.task_version, target,
-                    result=result, error_code=result.error_code,
-                ),
-            )
+            if self._repository is None:
+                finalized = self._attempts.finalize_result(
+                    receipt,
+                    commit=partial(
+                        self._transition_execution_task,
+                        task.task_id,
+                        task.task_version,
+                        target,
+                        result=result,
+                        error_code=result.error_code,
+                    ),
+                )
+            else:
+                def persist_result(commit, candidate: ExecutionAttempt) -> None:
+                    expected_version = task.task_version
+
+                    def write(updated_task: TaskRecord) -> None:
+                        commit(
+                            partial(self._repository.finalize_result_with_task, receipt),
+                            candidate,
+                            updated_task,
+                            expected_task_version=expected_version,
+                            expected_attempt_status=AttemptStatus.RUNNING,
+                            allow_existing_receipt=False,
+                        )
+
+                    self._transition_execution_task(
+                        task.task_id,
+                        expected_version,
+                        target,
+                        result=result,
+                        error_code=result.error_code,
+                        persistence=write,
+                    )
+
+                finalized = self._persist_attempt(
+                    partial(self._attempts.finalize_result, receipt),
+                    persist_result,
+                    previous_status=attempt.status,
+                )
             self._reservations.release(attempt.attempt_id)
             return finalized
 
     def cancel(self, task_id: str, expected_version: int) -> TaskRecord:
         """Cancel through TaskService and close any corresponding active attempt."""
         with self._attempts.coordination():
+            current = self._tasks.get_task(task_id)
+            if type(expected_version) is not int or expected_version < 0:
+                raise ValueError("expected_version must be a non-negative integer")
+            if current.status is TaskStatus.CANCELLED:
+                return current
             attempt = self._attempts.get_for_task(task_id)
             if attempt is None:
                 return self._tasks.cancel_task(task_id, expected_version)
             if attempt.status not in _ACTIVE_ATTEMPTS:
-                return self._transition_execution_task(task_id, expected_version, TaskStatus.CANCELLED)
+                return self._transition_execution_task(
+                    task_id, expected_version, TaskStatus.CANCELLED,
+                )
 
             cancelled: TaskRecord
 
-            def cancel_task() -> None:
-                nonlocal cancelled
-                cancelled = self._transition_execution_task(task_id, expected_version, TaskStatus.CANCELLED)
+            if self._repository is None:
+                def cancel_task() -> None:
+                    nonlocal cancelled
+                    cancelled = self._transition_execution_task(
+                        task_id, expected_version, TaskStatus.CANCELLED,
+                    )
 
-            self._attempts.close_attempt(
-                attempt.attempt_id, AttemptStatus.CANCELLED, self._now(), commit=cancel_task,
-            )
+                self._attempts.close_attempt(
+                    attempt.attempt_id,
+                    AttemptStatus.CANCELLED,
+                    self._now(),
+                    commit=cancel_task,
+                )
+            else:
+                def persist_cancel(commit, candidate: ExecutionAttempt) -> None:
+                    nonlocal cancelled
+                    expected = expected_version
+
+                    def write(updated_task: TaskRecord) -> None:
+                        commit(
+                            self._repository.close_attempt_with_task,
+                            candidate,
+                            updated_task,
+                            expected_task_version=expected,
+                            expected_attempt_status=attempt.status,
+                        )
+
+                    cancelled = self._transition_execution_task(
+                        task_id,
+                        expected,
+                        TaskStatus.CANCELLED,
+                        persistence=write,
+                    )
+
+                self._persist_attempt(
+                    partial(
+                        self._attempts.close_attempt, attempt.attempt_id,
+                        AttemptStatus.CANCELLED, self._now(),
+                    ),
+                    persist_cancel,
+                    previous_status=attempt.status,
+                )
             self._reservations.release(attempt.attempt_id)
             return cancelled
 
@@ -570,7 +772,12 @@ class ExecutionDispatcher:
             ]
 
     def _require_unexpired(
-        self, attempt: ExecutionAttempt, task: TaskRecord, now: datetime, *, publish_only: bool = False,
+        self,
+        attempt: ExecutionAttempt,
+        task: TaskRecord,
+        now: datetime,
+        *,
+        publish_only: bool = False,
     ) -> None:
         if attempt.status is AttemptStatus.EXPIRED:
             raise AttemptExpired("Execution attempt expired")
@@ -579,40 +786,104 @@ class ExecutionDispatcher:
             raise AttemptExpired("Execution attempt expired")
 
     def _expire(
-        self, attempt: ExecutionAttempt, task: TaskRecord, now: datetime, *, publish_only: bool = False,
+        self,
+        attempt: ExecutionAttempt,
+        task: TaskRecord,
+        now: datetime,
+        *,
+        publish_only: bool = False,
     ) -> ExecutionAttempt:
-        transition = self._publish_execution_transition if publish_only else self._transition_execution_task
+        transition = (
+            self._publish_execution_transition
+            if publish_only
+            else self._transition_execution_task
+        )
 
-        def fail_task() -> None:
-            if (
+        def should_fail_task() -> bool:
+            return (
                 task.status in {TaskStatus.SCHEDULED, TaskStatus.RUNNING}
                 and self._selection_matches(task, attempt)
-            ):
-                transition(
-                    task.task_id, task.task_version, TaskStatus.FAILED,
-                    error_code="execution_timeout",
-                )
+            )
 
-        expired = self._attempts.close_attempt(
-            attempt.attempt_id, AttemptStatus.EXPIRED, now, commit=fail_task,
-        )
+        if self._repository is None:
+            def fail_task() -> None:
+                if should_fail_task():
+                    transition(
+                        task.task_id, task.task_version, TaskStatus.FAILED,
+                        error_code="execution_timeout",
+                    )
+
+            expired = self._attempts.close_attempt(
+                attempt.attempt_id, AttemptStatus.EXPIRED, now, commit=fail_task,
+            )
+        else:
+            def persist_expiry(commit, candidate: ExecutionAttempt) -> None:
+                if should_fail_task():
+                    expected = task.task_version
+
+                    def write(updated_task: TaskRecord) -> None:
+                        commit(
+                            self._repository.close_attempt_with_task,
+                            candidate,
+                            updated_task,
+                            expected_task_version=expected,
+                            expected_attempt_status=attempt.status,
+                        )
+
+                    transition(
+                        task.task_id,
+                        expected,
+                        TaskStatus.FAILED,
+                        error_code="execution_timeout",
+                        persistence=write,
+                    )
+                else:
+                    commit(
+                        self._repository.close_attempt_with_task,
+                        candidate,
+                        None,
+                        expected_attempt_status=attempt.status,
+                    )
+
+            expired = self._persist_attempt(
+                partial(
+                    self._attempts.close_attempt, attempt.attempt_id,
+                    AttemptStatus.EXPIRED, now,
+                ),
+                persist_expiry,
+                previous_status=attempt.status,
+            )
         self._reservations.release(attempt.attempt_id)
         return expired
 
     def _transition_execution_task(
-        self, task_id: str, expected_version: int, target_status: TaskStatus, **changes: object,
+        self,
+        task_id: str,
+        expected_version: int,
+        target_status: TaskStatus,
+        *,
+        persistence: Callable[[TaskRecord], object] | None = None,
+        **changes: object,
     ) -> TaskRecord:
         updated = self._tasks._transition_execution_task(
-            task_id, expected_version, target_status, owner=self._attempts, **changes,
+            task_id, expected_version, target_status, owner=self._attempts,
+            persistence=persistence, **changes,
         )
         assert updated is not None
         return updated
 
     def _publish_execution_transition(
-        self, task_id: str, expected_version: int, status: TaskStatus, **changes: object,
+        self,
+        task_id: str,
+        expected_version: int,
+        status: TaskStatus,
+        *,
+        persistence: Callable[[TaskRecord], object] | None = None,
+        **changes: object,
     ) -> None:
         self._tasks._transition_execution_task(
-            task_id, expected_version, status, owner=self._attempts, publish_only=True, **changes,
+            task_id, expected_version, status, owner=self._attempts,
+            publish_only=True, persistence=persistence, **changes,
         )
 
     @staticmethod

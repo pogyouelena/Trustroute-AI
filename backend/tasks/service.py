@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import datetime, timezone
 from threading import RLock
 
@@ -217,13 +218,14 @@ class TaskService:
         *,
         owner: object,
         publish_only: bool = False,
+        persistence: Callable[[TaskRecord], object] | None = None,
         **changes: object,
     ) -> TaskRecord | None:
         """Apply a dispatcher transition for a task already removed from the queue."""
         with self._lock:
             return self._registry._transition_execution_task(
                 task_id, expected_version, target_status, owner=owner,
-                publish_only=publish_only, **changes,
+                publish_only=publish_only, persistence=persistence, **changes,
             )
 
     def recover_from_repository(self) -> list[TaskRecord]:

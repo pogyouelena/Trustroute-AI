@@ -164,6 +164,7 @@ class TaskRegistry:
         *,
         owner: object,
         publish_only: bool = False,
+        persistence: Callable[[TaskRecord], object] | None = None,
         **changes: object,
     ) -> TaskRecord | None:
         """Claim at scheduling and preserve ownership through terminal states."""
@@ -177,6 +178,7 @@ class TaskRegistry:
             execution_owner=owner,
             claim_execution=target_status is TaskStatus.SCHEDULED,
             publish_only=publish_only,
+            persistence=persistence,
         )
         return None if publish_only else updated
 
@@ -190,6 +192,7 @@ class TaskRegistry:
         execution_owner: object | None = None,
         claim_execution: bool = False,
         publish_only: bool = False,
+        persistence: Callable[[TaskRecord], object] | None = None,
     ) -> TaskRecord:
         with self._lock:
             task_lock = self._task_locks.get(task_id)
@@ -240,15 +243,19 @@ class TaskRegistry:
                 updated = working.with_updates(**detached_changes)
                 snapshot = updated.model_copy(deep=True)
 
-            if self._repository is not None:
+            write: Callable[[TaskRecord], object] | None = persistence
+            if write is None and self._repository is not None:
+                write = partial(
+                    self._repository.update_task,
+                    expected_version=current.task_version,
+                    remove_queue_entry=(
+                        updated.status is not TaskStatus.QUEUED
+                    ),
+                )
+
+            if write is not None:
                 try:
-                    self._repository.update_task(
-                        updated,
-                        expected_version=current.task_version,
-                        remove_queue_entry=(
-                            updated.status is not TaskStatus.QUEUED
-                        ),
-                    )
+                    write(updated)
                 except RepositoryTaskVersionConflict as error:
                     raise TaskVersionConflict(
                         task_id,

@@ -1216,7 +1216,7 @@ Typed methods in `SQLiteRepository`:
 - `update_task(record, expected_version=..., remove_queue_entry=...)`
 - `update_task_and_queue(...)` / `delete_task_queue_entry(task_id)` / `delete_task(task_id)`
 - `enqueue_task(...)` / `dequeue_task()` / `list_queue_entries()` / `load_pending_queue()` / `restore_queue(...)`
-- `has_attempt_evidence(task_id)` (read-only recovery guard; Attempt persistence itself is not implemented in this stage)
+- `has_attempt_evidence(task_id)` (read-only recovery guard; Stage 4.6.4 now persists Attempt/Receipt rows, while restart rehydration remains Stage 4.6.5 work)
 
 `request_json` and `result_json` are encrypted envelopes; queue entries store only task ID, priority, sequence, and enqueue time. Task and queue creation commit in one transaction; status changes and queue-entry removal happen in the same transaction as the optimistic task-version update.
 
@@ -1253,10 +1253,88 @@ Before the ExecutionRunner starts, the Controller loads and validates all persis
 
 ### Current limitations
 
-- Attempt, Receipt, execution-history, and SQLite Audit persistence remain future work; interrupted tasks cannot be resumed and are failed closed.
+- Attempt, Receipt, execution-history, and SQLite Audit persistence remain future work; interrupted tasks cannot be resumed and are failed closed. (Stage 4.6.4 subsequently added Attempt/Receipt persistence; restart recovery remains Stage 4.6.5.)
 - No automatic retry, task migration between Controllers, or multi-controller sequence coordination.
 - Key rotation and re-encryption tooling are not implemented; losing the key makes persisted task content unrecoverable.
 - Cancellation API redesign, new scheduler algorithms, Worker protocol changes, and distributed controllers are out of scope.
 - Queue sequence uniqueness is enforced per database; multiple Controllers sharing one SQLite file are not a supported deployment.
 
 Focused coverage lives in `tests/test_persistence_tasks.py`; database and node suites remain `tests/test_database.py` and `tests/test_persistence_nodes.py`.
+
+## Attempt & Receipt persistence (Stage 4.6.4)
+
+Stage 4.6.4 persists the complete execution-attempt and result-receipt lifecycle using the existing schema version 1 `attempts` and `receipts` tables. No schema migration or second execution system was introduced. Persistence remains optional: without a configured `DATABASE_URL`, the in-memory AttemptRegistry/ExecutionDispatcher behavior is unchanged.
+
+### Attempt persistence architecture
+
+`SQLiteRepository` now provides typed Attempt operations:
+
+- `save_attempt(attempt)` / `get_attempt(attempt_id)` / `list_attempts(status=..., task_id=...)` / `update_attempt(attempt, expected_status=...)` / `load_attempts()`
+
+Persisted fields are the canonical `ExecutionAttempt` fields: `attempt_id`, `task_id`, `worker_id`, `controller_epoch`, `selected_trust_version`, status, creation/start/finish/expiry timestamps, and `result_digest`. Records are validated back through the existing Pydantic model; corrupt or illegal records raise typed repository errors. Attempt and receipt rows contain no Worker secret, HMAC material, API key, token, or authentication header.
+
+Lifecycle updates use conditional status predicates. Only legal transitions are accepted: OFFERED → RUNNING/CANCELLED/EXPIRED, RUNNING → COMPLETED/FAILED/CANCELLED/EXPIRED; terminal attempts never return to RUNNING. Repeated repository close with the same terminal state is idempotent.
+
+### Receipt persistence architecture
+
+`SQLiteRepository` provides:
+
+- `save_receipt(receipt)` / `get_receipt(attempt_id)` / `get_receipt_by_attempt(attempt_id)` / `list_receipts(task_id=...)`
+
+The `receipts.attempt_id` primary key remains the single-acceptance guard. A receipt must bind to the persisted attempt's `task_id`, `worker_id`, and `controller_epoch`. A second independent receipt insertion is rejected; matching result retries return the original accepted receipt. Receipts also contain no credential material.
+
+### Transaction boundaries
+
+- **Attempt scheduling**: one SQLite transaction inserts the OFFERED Attempt, updates the Task to SCHEDULED with its expected `task_version`, and removes any active queue entry. Attempt insertion and task/queue state cannot partially commit.
+- **Attempt start**: one transaction conditionally updates OFFERED → RUNNING and Task SCHEDULED → RUNNING with the expected task version. A database failure prevents RUNNING publication and prevents issuing the execution grant.
+- **Result acceptance**: one transaction checks for an existing accepted Receipt, inserts the Receipt, moves the Attempt to its terminal state, moves the Task to COMPLETED/FAILED, and persists the `TaskResult` through the existing Stage 4.6.3 `TaskCipher` encryption. There is no plaintext fallback.
+- **Cancellation and expiry**: one transaction conditionally closes the Attempt and applies the corresponding terminal Task transition where applicable. Repeated close is idempotent. A failed write leaves both memory state and the reservation unchanged.
+- Task updates use the existing optimistic `task_version` predicate; attempt updates use status predicates. Stale versions cannot overwrite newer state.
+
+### Dispatcher integration
+
+`ExecutionDispatcher` accepts an optional repository (also taken from the AttemptRegistry when present) and uses persistence-aware callbacks at:
+
+- `schedule_next()`
+- Start authorization (`_authorize_start`)
+- `submit_result()`
+- `cancel()`
+- `expire_attempts()` / expiry during start/result authorization
+
+`get_offer_for_worker()` remains a read-only authorization view because it performs no mutation. PolicyEngine, Trust/data checks, Runtime checks, secure scheduling, GPU-memory reservations, Worker authentication, offer/start/result semantics, attempt ownership, epoch checks, and existing error codes are unchanged. The repository is never consulted to bypass an authorization boundary.
+
+Start holds the selected node's trust lock from authorization through the SQLite write and publication of RUNNING. A revocation that acquires the lock first prevents the grant. The lock order for Start is AttemptRegistry coordination → per-node trust lock → TaskService → per-task lock → SQLite. Node trust writes take the per-node trust lock before SQLite. Heartbeats take the NodeRegistry lock and do not wait for the trust lock or execution coordination. SQLite repository operations do not acquire these application locks. SQLite writer contention is subject to the configured busy timeout. Grant encoding, network calls, scoring and Worker model execution stay outside the trust lock.
+
+In a repository-backed AttemptRegistry, lifecycle mutations require the Dispatcher persistence callback. The callback writes the associated attempt, task and receipt where applicable in a single transaction. A result retry returns the original receipt after checking its durable attempt and task, while a conflicting digest is rejected. Repeated cancellation returns the already-cancelled Task snapshot without issuing a transition or releasing the reservation again.
+
+The Controller validates transitions and prepares snapshots before writing SQLite. After commit, it publishes the Task, Attempt and indexes under execution coordination. If publication fails or a write exception leaves the commit outcome uncertain, the Dispatcher blocks further coordinated execution and retains the reservations. To reconcile, take this Controller out of service and inspect the durable Task, Attempt and Receipt before any redistribution of the work or reuse of its GPU capacity. SQLite remains authoritative. This stage provides no automatic reconciliation or redispatch on restart.
+
+### Idempotency guarantees
+
+- Duplicate Attempt IDs are rejected by the primary key and repository check.
+- Duplicate Receipt insertion for one Attempt is rejected by the primary key; one Attempt never has two independently accepted Receipts.
+- A matching duplicate result submission returns the original accepted Receipt and does not create a second receipt or task transition.
+- A conflicting digest returns the existing `ResultConflict` behavior.
+- Concurrent result submissions serialize under the AttemptRegistry coordination lock and SQLite transaction; exactly one receipt is accepted.
+- A terminal Attempt cannot become RUNNING again; cancelled/expired attempts reject late results.
+- A stale Task version cannot overwrite newer state.
+- Matching duplicate results do not re-release an already released GPU reservation.
+
+### Failure behavior and resource reservations
+
+- Database failures during scheduling/start/result/cancel/expiry fail closed: no new RUNNING publication, no execution grant, no accepted receipt, and no in-memory success claim unless the transaction committed first.
+- A scheduling persistence failure releases the just-created reservation; an active execution's reservation is not released by a failed terminal write.
+- Reservations remain in-memory (`ResourceReservationRegistry`) and are never persisted.
+- Reservation lifecycle is preserved: reserve for a scheduled attempt; keep while RUNNING; release after successful terminal persistence; release on successful cancellation/expiry; release remains idempotent.
+- `attempts`/`receipts` reading methods (`load_attempts`, `list_receipts`) are prepared for Stage 4.6.5 recovery.
+
+### Scope and known limitations
+
+- No Controller restart recovery orchestration, Controller epoch rotation, full active-Attempt invalidation, startup recovery transaction, or automatic retry/redispatch of uncertain work in this stage. Those belong to Stage 4.6.5.
+- After a Controller restart, persisted Attempt/Receipt rows are readable through repository methods but are not yet rehydrated into the AttemptRegistry/Worker API; existing Task/Queue recovery rules still apply.
+- This stage does **not** provide exactly-once execution across Controller restarts. That requires Stage 4.6.5 recovery integration and Worker-side deduplication; do not claim exactly-once execution.
+- Attempts and receipts are metadata-only (IDs, status, timestamps, digests); no payload encryption is needed for them. Persisted TaskResult content uses the Stage 4.6.3 encrypted TaskCipher path.
+- Single Controller and one SQLite writer are still assumed; no distributed controllers or multi-writer coordination.
+- Attempt history retention/deletion, receipt reclaim, and SQLite Audit persistence remain future work.
+
+Focused coverage lives in `tests/test_persistence_execution.py`; prior suites remain `tests/test_persistence_tasks.py`, `tests/test_persistence_nodes.py`, and `tests/test_database.py`.

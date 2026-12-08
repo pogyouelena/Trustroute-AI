@@ -4,6 +4,7 @@ from datetime import datetime
 from threading import RLock
 from uuid import UUID, uuid4
 
+from backend.database.repository import SQLiteRepository
 from backend.models.execution import AttemptStatus, ExecutionAttempt, ResultReceipt
 
 
@@ -30,15 +31,29 @@ class ResultConflict(ExecutionAttemptError):
     """A different result has already been accepted for this attempt."""
 
 
+class ExecutionPublicationError(RuntimeError):
+    """Durable execution state could not be safely published in memory."""
+
+
 class AttemptRegistry:
     """In-memory attempt and receipt storage scoped to one Controller epoch.
 
-    Commit callbacks are synchronous in-memory task transitions. The registry
-    validates the proposed records first and publishes them only if the callback
-    succeeds. Callbacks must not reenter the registry or perform external work.
+    Commit callbacks are synchronous in-memory task transitions. Persist
+    callbacks are invoked before any attempt/receipt publication and are
+    supplied by ExecutionDispatcher to write the attempt/receipt plus the
+    corresponding task state in one repository transaction. A repository-backed
+    registry requires this callback for each lifecycle mutation. Callbacks must
+    not reenter the registry or perform external work beyond that persistence.
     """
 
-    def __init__(self, *, controller_epoch: UUID | None = None):
+    def __init__(
+        self,
+        *,
+        controller_epoch: UUID | None = None,
+        repository: SQLiteRepository | None = None,
+    ):
+        if repository is not None and not isinstance(repository, SQLiteRepository):
+            raise TypeError("repository must be a SQLiteRepository")
         self._controller_epoch = controller_epoch if controller_epoch is not None else uuid4()
         self._lock = RLock()
         self._attempts: dict[UUID, ExecutionAttempt] = {}
@@ -46,6 +61,12 @@ class AttemptRegistry:
         self._offered_by_worker: dict[str, dict[UUID, None]] = {}
         self._latest_by_task: dict[str, UUID] = {}
         self._receipts: dict[UUID, ResultReceipt] = {}
+        self._repository = repository
+        self._publication_failed = False
+
+    @property
+    def repository(self) -> SQLiteRepository | None:
+        return self._repository
 
     @property
     def controller_epoch(self) -> UUID:
@@ -55,7 +76,16 @@ class AttemptRegistry:
     def coordination(self) -> Iterator[None]:
         """Serialize dispatcher operations using this registry's lock."""
         with self._lock:
+            self._require_consistent_publication()
             yield
+
+    def _require_consistent_publication(self) -> None:
+        if self._publication_failed:
+            raise ExecutionPublicationError("Execution persistence requires reconciliation")
+
+    def _mark_publication_failed(self) -> None:
+        # Dispatcher calls this while holding the coordination lock.
+        self._publication_failed = True
 
     def get_attempt(self, attempt_id: UUID) -> ExecutionAttempt:
         with self._lock:
@@ -87,6 +117,7 @@ class AttemptRegistry:
         attempt: ExecutionAttempt,
         *,
         commit: Callable[[], object] | None = None,
+        persist: Callable[[ExecutionAttempt], object] | None = None,
     ) -> ExecutionAttempt:
         candidate = attempt.with_updates()
         with self._lock:
@@ -99,7 +130,7 @@ class AttemptRegistry:
             current_id = self._latest_by_task.get(candidate.task_id)
             if current_id is not None and self._attempts[current_id].status in _ACTIVE_STATUSES:
                 raise AttemptConflict("Task already has an active attempt")
-            snapshot = self._publish_attempt(candidate, commit)
+            snapshot = self._publish_attempt(candidate, commit, persist)
             self._latest_by_task[candidate.task_id] = candidate.attempt_id
             return snapshot
 
@@ -109,6 +140,7 @@ class AttemptRegistry:
         now: datetime,
         *,
         commit: Callable[[], object] | None = None,
+        persist: Callable[[ExecutionAttempt], object] | None = None,
     ) -> ExecutionAttempt:
         _require_aware(now)
         with self._lock:
@@ -118,16 +150,18 @@ class AttemptRegistry:
             if now >= attempt.expires_at:
                 raise AttemptExpired("Attempt deadline has passed")
             candidate = attempt.with_updates(status=AttemptStatus.RUNNING, started_at=now)
-            return self._publish_attempt(candidate, commit)
+            return self._publish_attempt(candidate, commit, persist)
 
     def finalize_result(
         self,
         receipt: ResultReceipt,
         *,
         commit: Callable[[], object] | None = None,
+        persist: Callable[[ExecutionAttempt], object] | None = None,
     ) -> ResultReceipt:
         candidate_receipt = ResultReceipt.model_validate(receipt.model_dump(mode="python"))
         with self._lock:
+            self._require_consistent_publication()
             attempt = self._get_attempt(candidate_receipt.attempt_id)
             if (
                 candidate_receipt.task_id != attempt.task_id
@@ -156,7 +190,7 @@ class AttemptRegistry:
                 result_digest=candidate_receipt.result_digest,
             )
             snapshot = candidate_receipt.model_copy(deep=True)
-            self._publish_attempt(candidate_attempt, commit)
+            self._publish_attempt(candidate_attempt, commit, persist)
             self._receipts[attempt.attempt_id] = candidate_receipt
             return snapshot
 
@@ -167,6 +201,7 @@ class AttemptRegistry:
         now: datetime,
         *,
         commit: Callable[[], object] | None = None,
+        persist: Callable[[ExecutionAttempt], object] | None = None,
     ) -> ExecutionAttempt:
         _require_aware(now)
         with self._lock:
@@ -178,13 +213,16 @@ class AttemptRegistry:
             if target_status == AttemptStatus.EXPIRED and now < attempt.expires_at:
                 raise AttemptConflict("Attempt deadline has not passed")
             candidate = attempt.with_updates(status=target_status, finished_at=now)
-            return self._publish_attempt(candidate, commit)
+            return self._publish_attempt(candidate, commit, persist)
 
     def list_expired(self, now: datetime) -> list[ExecutionAttempt]:
         """Return active attempts due for explicit expiration."""
         _require_aware(now)
         with self._lock:
-            active_attempts = (self._attempts[attempt_id] for attempt_id in self._active_attempt_ids)
+            active_attempts = (
+                self._attempts[attempt_id]
+                for attempt_id in self._active_attempt_ids
+            )
             return [
                 attempt.model_copy(deep=True)
                 for attempt in active_attempts
@@ -201,9 +239,17 @@ class AttemptRegistry:
         self,
         attempt: ExecutionAttempt,
         commit: Callable[[], object] | None,
+        persist: Callable[[ExecutionAttempt], object] | None = None,
     ) -> ExecutionAttempt:
+        if commit is not None and persist is not None:
+            raise ValueError("Attempt commit and persist callbacks are exclusive")
+        if self._repository is not None and persist is None:
+            raise ValueError("Repository-backed AttemptRegistry requires a persistence callback")
+        self._require_consistent_publication()
         snapshot = attempt.model_copy(deep=True)
-        if commit is not None:
+        if persist is not None:
+            persist(attempt)
+        elif commit is not None:
             commit()
         self._attempts[attempt.attempt_id] = attempt
         if attempt.status in _ACTIVE_STATUSES:

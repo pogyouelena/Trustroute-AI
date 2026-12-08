@@ -79,19 +79,23 @@ async def _execution_lifespan(
                 repository.close()
                 raise
 
+        attempt_registry = AttemptRegistry(repository=repository)
+        attempt_registry = AttemptRegistry(repository=repository)
         dispatcher = ExecutionDispatcher(
             task_service=task_service,
             node_registry=app.state.node_registry,
             scheduler_engine=SchedulerEngine(),
             scheduler_scorer=SchedulerScorer(),
             scheduler_router=SchedulerRouter(),
-            attempt_registry=AttemptRegistry(),
+            attempt_registry=attempt_registry,
             clock=lambda: datetime.now(timezone.utc),
+            repository=repository,
         )
         runner = ExecutionRunner(
             dispatcher, tick_interval=tick_interval, max_tasks_per_tick=max_tasks_per_tick,
         )
         app.state.task_service = task_service
+        app.state.attempt_registry = attempt_registry
         app.state.execution_dispatcher = dispatcher
         app.state.execution_runner = runner
 

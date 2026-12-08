@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from backend.core.config import load_database_url
 from backend.database.db import (
@@ -23,6 +24,11 @@ from backend.database.db import (
     Database,
     DatabaseConfigurationError,
     DatabaseError,
+)
+from backend.models.execution import (
+    AttemptStatus,
+    ExecutionAttempt,
+    ResultReceipt,
 )
 from backend.models.identity import NodeIdentity
 from backend.models.node import ComputeNode
@@ -110,6 +116,46 @@ class RepositoryQueueConflict(RepositoryError):
 
 class RepositoryTaskEncryptionRequired(RepositoryError):
     """Task persistence is enabled without configured payload encryption."""
+
+
+class RepositoryAttemptNotFound(RepositoryError):
+    """The requested attempt is not persisted."""
+
+    def __init__(self, attempt_id: UUID):
+        super().__init__(f"Persisted attempt not found: {attempt_id}")
+        self.attempt_id = attempt_id
+
+
+class RepositoryDuplicateAttempt(RepositoryError):
+    """An attempt with this ID already has a persisted record."""
+
+    def __init__(self, attempt_id: UUID):
+        super().__init__(f"Persisted attempt already exists: {attempt_id}")
+        self.attempt_id = attempt_id
+
+
+class RepositoryAttemptStateConflict(RepositoryError):
+    """An attempt lifecycle update observed an incompatible state."""
+
+
+class RepositoryReceiptNotFound(RepositoryError):
+    """The requested receipt is not persisted."""
+
+    def __init__(self, attempt_id: UUID):
+        super().__init__(f"Persisted receipt not found: {attempt_id}")
+        self.attempt_id = attempt_id
+
+
+class RepositoryDuplicateReceipt(RepositoryError):
+    """The attempt already has an independently accepted receipt."""
+
+    def __init__(self, attempt_id: UUID):
+        super().__init__(f"Persisted receipt already exists: {attempt_id}")
+        self.attempt_id = attempt_id
+
+
+class RepositoryResultConflict(RepositoryError):
+    """A different digest has already been accepted for this attempt."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -660,59 +706,71 @@ class SQLiteRepository:
         ):
             raise RepositoryDataError("Invalid queue removal flag")
 
+        with self.transaction():
+            self._write_task_update(
+                record, expected_version, remove_queue_entry,
+            )
+
+        return record.model_copy(deep=True)
+
+    def _write_task_update(
+        self,
+        record: TaskRecord,
+        expected_version: int,
+        remove_queue_entry: bool | None = None,
+    ) -> None:
+        """Write one conditional task update inside an existing transaction."""
+
         values = self._task_insert_values(record)
 
-        with self.transaction():
+        row = self.fetchone(
+            "SELECT task_version FROM tasks WHERE task_id = ?",
+            (record.task_id,),
+        )
+        if row is None:
+            raise RepositoryTaskNotFound(record.task_id)
+
+        actual_version = row[0]
+        if type(actual_version) is not int or actual_version < 0:
+            raise RepositoryDataError("Invalid persisted task version")
+        if actual_version != expected_version:
+            raise RepositoryTaskVersionConflict(
+                record.task_id, expected_version, actual_version,
+            )
+
+        cursor = self.execute(
+            """
+            UPDATE tasks
+            SET request_json = ?, status = ?, task_version = ?,
+                priority = ?, created_at = ?, updated_at = ?,
+                started_at = ?, finished_at = ?, selected_node_id = ?,
+                selected_trust_version = ?, result_json = ?, error_code = ?
+            WHERE task_id = ? AND task_version = ?
+            """,
+            values[1:] + (record.task_id, expected_version),
+        )
+
+        if cursor.rowcount != 1:
             row = self.fetchone(
                 "SELECT task_version FROM tasks WHERE task_id = ?",
                 (record.task_id,),
             )
             if row is None:
                 raise RepositoryTaskNotFound(record.task_id)
-
-            actual_version = row[0]
-            if type(actual_version) is not int or actual_version < 0:
-                raise RepositoryDataError("Invalid persisted task version")
-            if actual_version != expected_version:
-                raise RepositoryTaskVersionConflict(
-                    record.task_id, expected_version, actual_version,
-                )
-
-            cursor = self.execute(
-                """
-                UPDATE tasks
-                SET request_json = ?, status = ?, task_version = ?,
-                    priority = ?, created_at = ?, updated_at = ?,
-                    started_at = ?, finished_at = ?, selected_node_id = ?,
-                    selected_trust_version = ?, result_json = ?, error_code = ?
-                WHERE task_id = ? AND task_version = ?
-                """,
-                values[1:] + (record.task_id, expected_version),
+            raise RepositoryTaskVersionConflict(
+                record.task_id, expected_version, row[0],
             )
 
-            if cursor.rowcount != 1:
-                row = self.fetchone(
-                    "SELECT task_version FROM tasks WHERE task_id = ?",
-                    (record.task_id,),
-                )
-                if row is None:
-                    raise RepositoryTaskNotFound(record.task_id)
-                raise RepositoryTaskVersionConflict(
-                    record.task_id, expected_version, row[0],
-                )
-
-            should_remove = (
-                record.status is not TaskStatus.QUEUED
-                if remove_queue_entry is None
-                else remove_queue_entry
+        should_remove = (
+            record.status is not TaskStatus.QUEUED
+            if remove_queue_entry is None
+            else remove_queue_entry
+        )
+        if should_remove:
+            self.execute(
+                "DELETE FROM queue_entries WHERE task_id = ?",
+                (record.task_id,),
             )
-            if should_remove:
-                self.execute(
-                    "DELETE FROM queue_entries WHERE task_id = ?",
-                    (record.task_id,),
-                )
-
-        return record.model_copy(deep=True)
 
     def update_task_and_queue(
         self,
@@ -761,9 +819,9 @@ class SQLiteRepository:
     def has_attempt_evidence(self, task_id: str) -> bool:
         """Return whether any persisted attempt references the task.
 
-        Attempt persistence is a later Stage 4.6 step, but recovery must not
-        requeue a task if an existing database row proves prior execution
-        activity.
+        Attempt/Receipt persistence is implemented in Stage 4.6.4. Recovery
+        still reads this evidence only; full active-attempt restoration is
+        deferred to Stage 4.6.5.
         """
         row = self.fetchone(
             "SELECT 1 FROM attempts WHERE task_id = ? LIMIT 1",
@@ -947,6 +1005,717 @@ class SQLiteRepository:
                 enqueued_at, label="queue enqueue timestamp",
             ),
         )
+
+    # ==================================
+    # Attempt and Receipt persistence (Stage 4.6.4)
+    # ==================================
+
+    _ATTEMPT_SELECT = """
+        SELECT attempt_id, task_id, worker_id, controller_epoch,
+               selected_trust_version, status, created_at, started_at,
+               finished_at, expires_at, result_digest
+        FROM attempts
+    """
+
+    _RECEIPT_SELECT = """
+        SELECT attempt_id, task_id, worker_id, controller_epoch, status,
+               task_version, result_digest, accepted_at
+        FROM receipts
+    """
+
+    _ATTEMPT_TERMINAL = frozenset({
+        AttemptStatus.COMPLETED,
+        AttemptStatus.FAILED,
+        AttemptStatus.CANCELLED,
+        AttemptStatus.EXPIRED,
+    })
+    _ATTEMPT_NEXT = {
+        AttemptStatus.OFFERED: frozenset({
+            AttemptStatus.RUNNING,
+            AttemptStatus.CANCELLED,
+            AttemptStatus.EXPIRED,
+        }),
+        AttemptStatus.RUNNING: frozenset({
+            AttemptStatus.COMPLETED,
+            AttemptStatus.FAILED,
+            AttemptStatus.CANCELLED,
+            AttemptStatus.EXPIRED,
+        }),
+        AttemptStatus.COMPLETED: frozenset(),
+        AttemptStatus.FAILED: frozenset(),
+        AttemptStatus.CANCELLED: frozenset(),
+        AttemptStatus.EXPIRED: frozenset(),
+    }
+
+    def save_attempt(self, attempt: ExecutionAttempt) -> ExecutionAttempt:
+        """Insert one canonical execution attempt."""
+
+        attempt = _validate_model_instance(
+            attempt, ExecutionAttempt, "attempt",
+        )
+
+        with self.transaction():
+            self._insert_attempt_row(attempt)
+
+        return attempt.model_copy(deep=True)
+
+    def get_attempt(self, attempt_id: UUID) -> ExecutionAttempt | None:
+        row = self.fetchone(
+            f"{self._ATTEMPT_SELECT} WHERE attempt_id = ?",
+            (str(attempt_id),),
+        )
+        if row is None:
+            return None
+        return self._attempt_from_row(row)
+
+    def list_attempts(
+        self,
+        *,
+        status: AttemptStatus | None = None,
+        task_id: str | None = None,
+    ) -> list[ExecutionAttempt]:
+        clauses: list[str] = []
+        parameters: list[object] = []
+        if status is not None:
+            if not isinstance(status, AttemptStatus):
+                raise RepositoryDataError("Invalid attempt status filter")
+            clauses.append("status = ?")
+            parameters.append(status.value)
+        if task_id is not None:
+            if not isinstance(task_id, str) or not task_id:
+                raise RepositoryDataError("Invalid attempt task filter")
+            clauses.append("task_id = ?")
+            parameters.append(task_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.fetchall(
+            f"{self._ATTEMPT_SELECT}{where} "
+            "ORDER BY created_at ASC, attempt_id ASC",
+            tuple(parameters),
+        )
+        return [self._attempt_from_row(row) for row in rows]
+
+    def load_attempts(self) -> list[ExecutionAttempt]:
+        """Alias for the Stage 4.6.5 recovery hydration path."""
+
+        return self.list_attempts()
+
+    def update_attempt(
+        self,
+        attempt: ExecutionAttempt,
+        *,
+        expected_status: AttemptStatus | None = None,
+    ) -> ExecutionAttempt:
+        """Conditionally update an attempt using an allowed lifecycle move."""
+
+        attempt = _validate_model_instance(
+            attempt, ExecutionAttempt, "attempt",
+        )
+
+        with self.transaction():
+            current = self._attempt_current_status(attempt.attempt_id)
+            if current is None:
+                raise RepositoryAttemptNotFound(attempt.attempt_id)
+            if (
+                expected_status is not None
+                and current is not expected_status
+            ):
+                raise RepositoryAttemptStateConflict(
+                    "Attempt status differs from the expected state"
+                )
+            if current is attempt.status:
+                if current in self._ATTEMPT_TERMINAL:
+                    return self._attempt_from_row(
+                        self.fetchone(
+                            f"{self._ATTEMPT_SELECT} WHERE attempt_id = ?",
+                            (str(attempt.attempt_id),),
+                        )
+                    )
+                # Active → same status is not a lifecycle transition.
+                raise RepositoryAttemptStateConflict(
+                    "Attempt is already in the requested state"
+                )
+            if attempt.status not in self._ATTEMPT_NEXT[current]:
+                raise RepositoryAttemptStateConflict(
+                    "Illegal attempt lifecycle transition"
+                )
+            self._update_attempt_row(attempt, expected_status=current)
+
+        return attempt.model_copy(deep=True)
+
+    def _attempt_current_status(
+        self, attempt_id: UUID,
+    ) -> AttemptStatus | None:
+        row = self.fetchone(
+            "SELECT status FROM attempts WHERE attempt_id = ?",
+            (str(attempt_id),),
+        )
+        if row is None:
+            return None
+        try:
+            return AttemptStatus(row[0])
+        except (ValueError, TypeError):
+            raise RepositoryDataError(
+                "Persisted attempt status is invalid"
+            ) from None
+
+    def _insert_attempt_row(self, attempt: ExecutionAttempt) -> None:
+        existing = self.fetchone(
+            "SELECT 1 FROM attempts WHERE attempt_id = ?",
+            (str(attempt.attempt_id),),
+        )
+        if existing is not None:
+            raise RepositoryDuplicateAttempt(attempt.attempt_id)
+
+        try:
+            self.execute(
+                """
+                INSERT INTO attempts (
+                    attempt_id, task_id, worker_id, controller_epoch,
+                    selected_trust_version, status, created_at, started_at,
+                    finished_at, expires_at, result_digest
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                self._attempt_insert_values(attempt),
+            )
+        except sqlite3.IntegrityError:
+            raise RepositoryDataError(
+                "Persisted attempt violates persistence constraints"
+            ) from None
+
+    @staticmethod
+    def _attempt_insert_values(attempt: ExecutionAttempt) -> tuple:
+        return (
+            str(attempt.attempt_id),
+            attempt.task_id,
+            attempt.worker_id,
+            str(attempt.controller_epoch),
+            attempt.selected_trust_version,
+            attempt.status.value,
+            _utc_timestamp(attempt.created_at),
+            _utc_timestamp(attempt.started_at),
+            _utc_timestamp(attempt.finished_at),
+            _utc_timestamp(attempt.expires_at),
+            attempt.result_digest,
+        )
+
+    def _update_attempt_row(
+        self,
+        attempt: ExecutionAttempt,
+        *,
+        expected_status: AttemptStatus,
+    ) -> None:
+        cursor = self.execute(
+            """
+            UPDATE attempts
+            SET status = ?, started_at = ?, finished_at = ?, result_digest = ?
+            WHERE attempt_id = ? AND status = ?
+            """,
+            (
+                attempt.status.value,
+                _utc_timestamp(attempt.started_at),
+                _utc_timestamp(attempt.finished_at),
+                attempt.result_digest,
+                str(attempt.attempt_id),
+                expected_status.value,
+            ),
+        )
+        if cursor.rowcount != 1:
+            current = self._attempt_current_status(attempt.attempt_id)
+            if current is None:
+                raise RepositoryAttemptNotFound(attempt.attempt_id)
+            raise RepositoryAttemptStateConflict(
+                "Attempt status changed concurrently"
+            )
+
+    @classmethod
+    def _attempt_from_row(cls, row) -> ExecutionAttempt:
+        if row is None:
+            raise RepositoryDataError("Persisted attempt is missing")
+
+        (
+            attempt_id,
+            task_id,
+            worker_id,
+            controller_epoch,
+            selected_trust_version,
+            status_value,
+            created_at,
+            started_at,
+            finished_at,
+            expires_at,
+            result_digest,
+        ) = row
+
+        try:
+            data = {
+                "attempt_id": UUID(str(attempt_id)),
+                "task_id": task_id,
+                "worker_id": worker_id,
+                "controller_epoch": UUID(str(controller_epoch)),
+                "selected_trust_version": selected_trust_version,
+                "status": AttemptStatus(status_value),
+                "created_at": cls._parse_timestamp(
+                    created_at, label="attempt created_at",
+                ),
+                "started_at": cls._parse_timestamp(
+                    started_at, label="attempt started_at", optional=True,
+                ),
+                "finished_at": cls._parse_timestamp(
+                    finished_at, label="attempt finished_at", optional=True,
+                ),
+                "expires_at": cls._parse_timestamp(
+                    expires_at, label="attempt expires_at",
+                ),
+                "result_digest": result_digest,
+            }
+        except (ValueError, TypeError):
+            raise RepositoryDataError(
+                "Persisted attempt record is invalid"
+            ) from None
+
+        try:
+            return ExecutionAttempt.model_validate(data)
+        except (ValueError, TypeError):
+            raise RepositoryDataError(
+                "Persisted attempt record is incompatible"
+            ) from None
+
+    def save_receipt(self, receipt: ResultReceipt) -> ResultReceipt:
+        """Insert a Receipt for an already persisted, consistent terminal result."""
+
+        receipt = _validate_model_instance(receipt, ResultReceipt, "receipt")
+
+        with self.transaction():
+            self._load_receipt_result(receipt)
+            existing = self.fetchone(
+                "SELECT 1 FROM receipts WHERE attempt_id = ?",
+                (str(receipt.attempt_id),),
+            )
+            if existing is not None:
+                raise RepositoryDuplicateReceipt(receipt.attempt_id)
+            self._insert_receipt_row(receipt)
+
+        return receipt.model_copy(deep=True)
+
+    def _insert_receipt_row(self, receipt: ResultReceipt) -> None:
+        try:
+            self.execute(
+                """
+                INSERT INTO receipts (
+                    attempt_id, task_id, worker_id, controller_epoch, status,
+                    task_version, result_digest, accepted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(receipt.attempt_id),
+                    receipt.task_id,
+                    receipt.worker_id,
+                    str(receipt.controller_epoch),
+                    receipt.status.value,
+                    receipt.task_version,
+                    receipt.result_digest,
+                    _utc_timestamp(receipt.accepted_at),
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise RepositoryDataError(
+                "Persisted receipt violates persistence constraints"
+            ) from None
+
+    def _validate_receipt_attempt_binding(
+        self,
+        receipt: ResultReceipt,
+        attempt: ExecutionAttempt,
+    ) -> None:
+        if (
+            receipt.attempt_id != attempt.attempt_id
+            or receipt.task_id != attempt.task_id
+            or receipt.worker_id != attempt.worker_id
+            or receipt.controller_epoch != attempt.controller_epoch
+        ):
+            raise RepositoryDataError(
+                "Receipt does not match its execution attempt"
+            )
+        if (
+            attempt.status.value != receipt.status.value
+            or attempt.result_digest != receipt.result_digest
+            or attempt.finished_at != receipt.accepted_at
+        ):
+            raise RepositoryDataError(
+                "Receipt does not match the terminal attempt result"
+            )
+
+    def _validate_receipt_task_binding(
+        self,
+        receipt: ResultReceipt,
+        attempt: ExecutionAttempt,
+        task: TaskRecord,
+    ) -> None:
+        self._validate_attempt_task_binding(attempt, task)
+        if task.task_version != receipt.task_version or task.status is not receipt.status:
+            raise RepositoryDataError(
+                "Receipt does not match the terminal task version and status"
+            )
+        result = task.result
+        if (
+            result is None
+            or result.task_id != receipt.task_id
+            or result.node_id != receipt.worker_id
+            or result.status is not receipt.status
+            or result.success != (receipt.status is TaskStatus.COMPLETED)
+        ):
+            raise RepositoryDataError(
+                "Receipt does not match the persisted task result"
+            )
+
+    def _load_receipt_result(
+        self, receipt: ResultReceipt,
+    ) -> tuple[ExecutionAttempt, TaskRecord]:
+        """Verify the complete terminal result within the caller's transaction."""
+        attempt = self.get_attempt(receipt.attempt_id)
+        if attempt is None:
+            raise RepositoryAttemptNotFound(receipt.attempt_id)
+        self._validate_receipt_attempt_binding(receipt, attempt)
+        task = self.get_task(receipt.task_id)
+        if task is None:
+            raise RepositoryTaskNotFound(receipt.task_id)
+        self._validate_receipt_task_binding(receipt, attempt, task)
+        return attempt, task
+
+    def get_committed_result(
+        self, attempt_id: UUID,
+    ) -> tuple[ResultReceipt, ExecutionAttempt, TaskRecord] | None:
+        """Read a receipt and its validated terminal snapshots atomically."""
+        with self.transaction():
+            receipt = self.get_receipt(attempt_id)
+            if receipt is None:
+                return None
+            attempt, task = self._load_receipt_result(receipt)
+            return receipt, attempt, task
+
+    def get_receipt(self, attempt_id: UUID) -> ResultReceipt | None:
+        row = self.fetchone(
+            f"{self._RECEIPT_SELECT} WHERE attempt_id = ?",
+            (str(attempt_id),),
+        )
+        if row is None:
+            return None
+        return self._receipt_from_row(row)
+
+    def get_receipt_by_attempt(
+        self, attempt_id: UUID,
+    ) -> ResultReceipt | None:
+        return self.get_receipt(attempt_id)
+
+    def list_receipts(
+        self, *, task_id: str | None = None,
+    ) -> list[ResultReceipt]:
+        if task_id is None:
+            rows = self.fetchall(
+                f"{self._RECEIPT_SELECT} "
+                "ORDER BY accepted_at ASC, attempt_id ASC"
+            )
+        else:
+            if not isinstance(task_id, str) or not task_id:
+                raise RepositoryDataError("Invalid receipt task filter")
+            rows = self.fetchall(
+                f"{self._RECEIPT_SELECT} WHERE task_id = ? "
+                "ORDER BY accepted_at ASC, attempt_id ASC",
+                (task_id,),
+            )
+        return [self._receipt_from_row(row) for row in rows]
+
+    @classmethod
+    def _receipt_from_row(cls, row) -> ResultReceipt:
+        if row is None:
+            raise RepositoryDataError("Persisted receipt is missing")
+
+        (
+            attempt_id,
+            task_id,
+            worker_id,
+            controller_epoch,
+            status_value,
+            task_version,
+            result_digest,
+            accepted_at,
+        ) = row
+
+        try:
+            return ResultReceipt(
+                attempt_id=UUID(str(attempt_id)),
+                task_id=task_id,
+                worker_id=worker_id,
+                controller_epoch=UUID(str(controller_epoch)),
+                status=TaskStatus(status_value),
+                task_version=task_version,
+                result_digest=result_digest,
+                accepted_at=cls._parse_timestamp(
+                    accepted_at, label="receipt accepted_at",
+                ),
+            )
+        except (ValueError, TypeError):
+            raise RepositoryDataError(
+                "Persisted receipt record is invalid"
+            ) from None
+
+    @classmethod
+    def _validate_attempt_task_binding(
+        cls,
+        attempt: ExecutionAttempt,
+        task: TaskRecord,
+    ) -> None:
+        if attempt.task_id != task.task_id:
+            raise RepositoryDataError(
+                "Attempt does not reference the persisted task"
+            )
+        if (
+            task.selected_node_id != attempt.worker_id
+            or task.selected_trust_version != attempt.selected_trust_version
+        ):
+            raise RepositoryDataError(
+                "Attempt does not match the task selection"
+            )
+
+    def save_attempt_with_task(
+        self,
+        attempt: ExecutionAttempt,
+        task: TaskRecord,
+        *,
+        expected_task_version: int,
+    ) -> ExecutionAttempt:
+        """Atomically insert an OFFERED attempt and persist SCHEDULED task."""
+
+        attempt = _validate_model_instance(
+            attempt, ExecutionAttempt, "attempt",
+        )
+        task = _validate_model_instance(task, TaskRecord, "task")
+        if attempt.status is not AttemptStatus.OFFERED:
+            raise RepositoryDataError("Scheduling requires an OFFERED attempt")
+        if task.status is not TaskStatus.SCHEDULED:
+            raise RepositoryDataError(
+                "Scheduling requires a SCHEDULED task snapshot"
+            )
+        self._validate_attempt_task_binding(attempt, task)
+
+        with self.transaction():
+            self._insert_attempt_row(attempt)
+            self._write_task_update(
+                task, expected_task_version, remove_queue_entry=True,
+            )
+
+        return attempt.model_copy(deep=True)
+
+    def start_attempt_with_task(
+        self,
+        attempt: ExecutionAttempt,
+        task: TaskRecord,
+        *,
+        expected_task_version: int,
+        expected_attempt_status: AttemptStatus = AttemptStatus.OFFERED,
+    ) -> ExecutionAttempt:
+        """Atomically persist OFFERED → RUNNING and Task RUNNING."""
+
+        attempt = _validate_model_instance(
+            attempt, ExecutionAttempt, "attempt",
+        )
+        task = _validate_model_instance(task, TaskRecord, "task")
+        if attempt.status is not AttemptStatus.RUNNING:
+            raise RepositoryDataError("Start requires a RUNNING attempt snapshot")
+        if task.status is not TaskStatus.RUNNING:
+            raise RepositoryDataError("Start requires a RUNNING task snapshot")
+        self._validate_attempt_task_binding(attempt, task)
+        if AttemptStatus.RUNNING not in self._ATTEMPT_NEXT[expected_attempt_status]:
+            raise RepositoryAttemptStateConflict(
+                "Illegal attempt start transition"
+            )
+
+        with self.transaction():
+            current = self._attempt_current_status(attempt.attempt_id)
+            if current is None:
+                raise RepositoryAttemptNotFound(attempt.attempt_id)
+            if current is not expected_attempt_status:
+                raise RepositoryAttemptStateConflict(
+                    "Attempt status differs from the expected state"
+                )
+            self._update_attempt_row(
+                attempt, expected_status=expected_attempt_status,
+            )
+            self._write_task_update(
+                task, expected_task_version, remove_queue_entry=True,
+            )
+
+        return attempt.model_copy(deep=True)
+
+    def finalize_result_with_task(
+        self,
+        receipt: ResultReceipt,
+        attempt: ExecutionAttempt,
+        task: TaskRecord,
+        *,
+        expected_task_version: int,
+        expected_attempt_status: AttemptStatus = AttemptStatus.RUNNING,
+        allow_existing_receipt: bool = True,
+    ) -> ResultReceipt:
+        """Atomically check/insert Receipt, terminal Attempt, terminal Task.
+
+        A matching previously accepted receipt is returned without changes;
+        a conflicting digest raises ``RepositoryResultConflict``. A live
+        coordinator can disable the duplicate return when it must confirm that
+        the particular snapshots supplied by this call were committed.
+        """
+
+        receipt = _validate_model_instance(receipt, ResultReceipt, "receipt")
+        attempt = _validate_model_instance(
+            attempt, ExecutionAttempt, "attempt",
+        )
+        task = _validate_model_instance(task, TaskRecord, "task")
+        self._validate_receipt_attempt_binding(receipt, attempt)
+        self._validate_receipt_task_binding(receipt, attempt, task)
+        if AttemptStatus(receipt.status.value) not in (
+            self._ATTEMPT_NEXT[expected_attempt_status]
+        ):
+            raise RepositoryAttemptStateConflict(
+                "Illegal attempt result transition"
+            )
+
+        with self.transaction():
+            existing = self.get_receipt(receipt.attempt_id)
+            if existing is not None:
+                self._load_receipt_result(existing)
+                if (
+                    existing.task_id != receipt.task_id
+                    or existing.worker_id != receipt.worker_id
+                    or existing.controller_epoch != receipt.controller_epoch
+                ):
+                    raise RepositoryDataError(
+                        "Accepted receipt does not match the requested attempt"
+                    )
+                if (
+                    existing.result_digest != receipt.result_digest
+                    or existing.status is not receipt.status
+                ):
+                    raise RepositoryResultConflict(
+                        "Attempt already has a different accepted result"
+                    )
+                if not allow_existing_receipt:
+                    raise RepositoryDataError(
+                        "Result was already committed independently"
+                    )
+                return existing
+
+            current = self.get_attempt(attempt.attempt_id)
+            if current is None:
+                raise RepositoryAttemptNotFound(attempt.attempt_id)
+            if current.status is not expected_attempt_status:
+                raise RepositoryAttemptStateConflict(
+                    "Attempt status differs from the expected state"
+                )
+            if (
+                current.task_id != attempt.task_id
+                or current.worker_id != attempt.worker_id
+                or current.controller_epoch != attempt.controller_epoch
+                or current.selected_trust_version != attempt.selected_trust_version
+                or current.created_at != attempt.created_at
+                or current.started_at != attempt.started_at
+                or current.expires_at != attempt.expires_at
+            ):
+                raise RepositoryDataError(
+                    "Terminal attempt disagrees with the persisted assignment"
+                )
+            persisted_task = self.get_task(task.task_id)
+            if persisted_task is None:
+                raise RepositoryTaskNotFound(task.task_id)
+            self._validate_attempt_task_binding(current, persisted_task)
+            if persisted_task.status is not TaskStatus.RUNNING:
+                raise RepositoryDataError(
+                    "Only a persisted running task can accept a new result"
+                )
+
+            self._insert_receipt_row(receipt)
+            self._update_attempt_row(
+                attempt, expected_status=expected_attempt_status,
+            )
+            self._write_task_update(
+                task, expected_task_version, remove_queue_entry=True,
+            )
+
+        return receipt.model_copy(deep=True)
+
+    def close_attempt_with_task(
+        self,
+        attempt: ExecutionAttempt,
+        task: TaskRecord | None,
+        *,
+        expected_task_version: int | None = None,
+        expected_attempt_status: AttemptStatus | None = None,
+    ) -> ExecutionAttempt:
+        """Atomically close an attempt and optionally persist its task state.
+
+        Repeating the same close on an already-terminal attempt is idempotent.
+        """
+
+        attempt = _validate_model_instance(
+            attempt, ExecutionAttempt, "attempt",
+        )
+        if attempt.status not in {
+            AttemptStatus.CANCELLED, AttemptStatus.EXPIRED,
+        }:
+            raise RepositoryDataError(
+                "Close requires a CANCELLED or EXPIRED attempt snapshot"
+            )
+        if task is not None:
+            task = _validate_model_instance(task, TaskRecord, "task")
+            if task.status not in {
+                TaskStatus.CANCELLED, TaskStatus.FAILED,
+            }:
+                raise RepositoryDataError(
+                    "Closed attempt requires a terminal task snapshot"
+                )
+            if expected_task_version is None:
+                raise RepositoryDataError(
+                    "Task version is required for a task close"
+                )
+            self._validate_attempt_task_binding(attempt, task)
+        elif expected_task_version is not None:
+            raise RepositoryDataError(
+                "Task version is only valid with a task snapshot"
+            )
+
+        with self.transaction():
+            current = self._attempt_current_status(attempt.attempt_id)
+            if current is None:
+                raise RepositoryAttemptNotFound(attempt.attempt_id)
+            if current in self._ATTEMPT_TERMINAL:
+                if current is attempt.status:
+                    return self._attempt_from_row(
+                        self.fetchone(
+                            f"{self._ATTEMPT_SELECT} WHERE attempt_id = ?",
+                            (str(attempt.attempt_id),),
+                        )
+                    )
+                raise RepositoryAttemptStateConflict(
+                    "Attempt is already terminal in another state"
+                )
+            if (
+                expected_attempt_status is not None
+                and current is not expected_attempt_status
+            ):
+                raise RepositoryAttemptStateConflict(
+                    "Attempt status differs from the expected state"
+                )
+            if attempt.status not in self._ATTEMPT_NEXT[current]:
+                raise RepositoryAttemptStateConflict(
+                    "Illegal attempt close transition"
+                )
+
+            if task is not None:
+                self._write_task_update(
+                    task, expected_task_version, remove_queue_entry=True,
+                )
+            self._update_attempt_row(attempt, expected_status=current)
+
+        return attempt.model_copy(deep=True)
 
     def _task_from_row(self, row) -> TaskRecord:
         cipher = self._require_task_cipher()
