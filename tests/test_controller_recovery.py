@@ -617,8 +617,8 @@ def test_legacy_restart_failed_task_with_active_attempt_preserves_task(harness):
     failed_task = scheduled.with_updates(
         status=TaskStatus.FAILED,
         error_code=CONTROLLER_RESTART_EXECUTION_STATE_UNKNOWN,
-        finished_at=NOW + timedelta(seconds=10),
-        updated_at=NOW + timedelta(seconds=10),
+        finished_at=scheduled.created_at + timedelta(seconds=10),
+        updated_at=scheduled.created_at + timedelta(seconds=10),
         task_version=scheduled.task_version + 1,
     )
     harness.repository.update_task(
@@ -1055,8 +1055,8 @@ def test_case_g_running_attempt_is_closed_and_worker_recorded(harness):
     failed_task = running_task.with_updates(
         status=TaskStatus.FAILED,
         error_code=CONTROLLER_RESTART_EXECUTION_STATE_UNKNOWN,
-        finished_at=NOW + timedelta(seconds=10),
-        updated_at=NOW + timedelta(seconds=10),
+        finished_at=running_task.created_at + timedelta(seconds=10),
+        updated_at=running_task.created_at + timedelta(seconds=10),
         task_version=running_task.task_version + 1,
     )
     harness.repository.update_task(

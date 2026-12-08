@@ -170,8 +170,32 @@ class IdentityAuthenticator:
         self._max_pending_per_node = max_pending_per_node
 
         self._clock = clock
+        self._active = True
 
         self._lock = RLock()
+
+    @property
+    def active(self) -> bool:
+        """Whether this authentication service belongs to an active lifecycle."""
+        with self._lock:
+            return self._active
+
+    def activate(self) -> None:
+        """Start a fresh Controller lifecycle and discard old challenges."""
+        with self._lock:
+            self._challenges.clear()
+            self._active = True
+
+    def invalidate(self) -> None:
+        """Invalidate this lifecycle and all outstanding challenges."""
+        with self._lock:
+            self._challenges.clear()
+            self._active = False
+
+    def reset_challenges(self) -> None:
+        """Discard outstanding challenges without changing lifecycle state."""
+        with self._lock:
+            self._challenges.clear()
 
     # ==================================
     # 5.1 Issue Challenge
@@ -185,6 +209,11 @@ class IdentityAuthenticator:
     ) -> AuthenticationChallenge:
 
         with self._lock:
+
+            if not self._active:
+                raise ValueError(
+                    "Authentication lifecycle is not active"
+                )
 
             if not isinstance(node_id, str) or node_id not in self._node_secrets:
                 raise ValueError(
@@ -293,6 +322,9 @@ class IdentityAuthenticator:
         if not isinstance(nonce, str):
             return None
         with self._lock:
+
+            if not self._active:
+                return None
 
             challenge = self._challenges.get(nonce)
 

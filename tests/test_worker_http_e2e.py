@@ -929,13 +929,22 @@ def test_controller_restart_rotates_epoch_and_rejects_the_old_live_attempt(
             restarted.snapshot(task.task_id)
         assert restarted.attempt_registry.get_receipt(old_attempt) is None
 
-        # Old Start proof: authenticates, but the attempt no longer exists.
+        # Old proofs were issued by the previous lifecycle and their nonces are
+        # invalidated, so they fail authentication before execution lookup.
         old_start = restarted.client.post(START_PATH, json=pending_start)
-        assert_denied(old_start, 404)
-        # Old Poll proof: authenticates, but no offer exists in the new epoch.
+        assert_denied(old_start, 401)
         old_poll = restarted.client.post(POLL_PATH, json=pending_poll)
-        assert old_poll.status_code == 204
-        assert old_poll.content == b""
+        assert_denied(old_poll, 401)
+
+        # A fresh, valid proof for the old Attempt still cannot authorize it.
+        fresh_start = restarted.proof(
+            WORKER_A, "worker_start", first.assignment_fields(assignment),
+        )
+        assert_denied(restarted.client.post(START_PATH, json=fresh_start), 404)
+        fresh_poll = restarted.proof(WORKER_A, "worker_poll", {})
+        fresh_poll_response = restarted.client.post(POLL_PATH, json=fresh_poll)
+        assert fresh_poll_response.status_code == 204
+        assert fresh_poll_response.content == b""
 
         # The restarted Controller serves new work under its own epoch.
         new_assignment, new_task = restarted.prepare_running(WORKER_A)

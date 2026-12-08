@@ -1,11 +1,13 @@
 """In-process scheduling, start authorization, and result acceptance."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from threading import RLock, local
 from uuid import UUID
 
 from backend.database.repository import RepositoryDataError, SQLiteRepository
@@ -40,6 +42,7 @@ from backend.services.attempt_registry import (
     ExecutionPublicationError,
     ResultConflict,
 )
+from backend.services.recovery_admission import RecoveryAdmission
 from backend.services.resource_reservations import (
     ResourceReservationRegistry,
 )
@@ -49,6 +52,32 @@ from backend.tasks.service import TaskService
 
 _ACTIVE_ATTEMPTS = frozenset({AttemptStatus.OFFERED, AttemptStatus.RUNNING})
 _WORKER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{2,63}")
+
+_CONTROLLER_SHUTDOWN_ADMISSION_PAUSED = "controller_shutdown"
+_CONTROLLER_SHUTDOWN_ADMISSION_MESSAGE = (
+    "Execution services are shutting down"
+)
+_EXECUTION_OPERATION_STATE = local()
+
+
+@contextmanager
+def execution_operation_admitted():
+    """Mark one already-admitted runner operation for shutdown draining.
+
+    This is only used by ``ExecutionRunner._dispatch_if_active`` after its
+    stop check. It lets an in-flight automatic scheduling operation finish
+    during shutdown while direct/new scheduling remains paused.
+    """
+    previous = getattr(_EXECUTION_OPERATION_STATE, "admitted", False)
+    _EXECUTION_OPERATION_STATE.admitted = True
+    try:
+        yield
+    finally:
+        _EXECUTION_OPERATION_STATE.admitted = previous
+
+
+def _execution_operation_admitted() -> bool:
+    return bool(getattr(_EXECUTION_OPERATION_STATE, "admitted", False))
 
 
 class ExecutionDenied(ExecutionAttemptError):
@@ -90,6 +119,7 @@ class ExecutionDispatcher:
         policy_engine: PolicyEngine | None = None,
         resource_reservations: ResourceReservationRegistry | None = None,
         repository: SQLiteRepository | None = None,
+        recovery_admission: RecoveryAdmission | None = None,
     ):
         if attempt_ttl <= timedelta(0):
             raise ValueError("attempt_ttl must be positive")
@@ -100,6 +130,10 @@ class ExecutionDispatcher:
                 raise ValueError(
                     "ExecutionDispatcher and AttemptRegistry repositories differ"
                 )
+        if recovery_admission is not None and not isinstance(
+            recovery_admission, RecoveryAdmission,
+        ):
+            raise TypeError("recovery_admission must be a RecoveryAdmission")
         self._tasks = task_service
         self._nodes = node_registry
         self._scheduler = scheduler_engine
@@ -123,23 +157,60 @@ class ExecutionDispatcher:
             if resource_reservations is not None
             else ResourceReservationRegistry()
         )
+        self._admission_lock = RLock()
+        self._admission_paused = False
+        self._admission_reason_code: str | None = None
+        self._admission_message: str | None = None
+        self._recovery_admission = recovery_admission
+        self._queue_wait_lock = RLock()
+        self._queue_wait_reason: str | None = None
+        self._queue_wait_task_id: str | None = None
+        self._status_observer: Callable[[], None] | None = None
+
+    def pause_execution_admission(
+        self,
+        *,
+        reason_code: str = _CONTROLLER_SHUTDOWN_ADMISSION_PAUSED,
+        message: str = _CONTROLLER_SHUTDOWN_ADMISSION_MESSAGE,
+    ) -> None:
+        """Pause new scheduling and grants for shutdown or an integrity fault.
+
+        Recovery waiting is per-Worker and must not use this global gate.
+        """
+        with self._admission_lock:
+            self._admission_paused = True
+            self._admission_reason_code = reason_code
+            self._admission_message = message
+
+    def execution_admission_status(self) -> dict[str, object]:
+        with self._admission_lock:
+            return {
+                "paused": self._admission_paused,
+                "reason_code": self._admission_reason_code,
+                "message": self._admission_message,
+            }
+
+    @property
+    def execution_admission_paused(self) -> bool:
+        with self._admission_lock:
+            return self._admission_paused
 
     def schedule_next(self) -> TaskRecord | None:
-        """Claim one task and publish a scheduled attempt or a rejection.
+        """Claim one eligible task and publish a scheduled attempt or rejection.
 
-        Candidates are filtered by the unified policy and then by resource
-        capacity. The final candidate choice, GPU-memory reservation, and
-        attempt creation are committed atomically under the AttemptRegistry
-        coordination lock, so concurrent scheduling calls cannot overcommit a
-        Worker's available resources.
+        In recovered operation the queue head is inspected without being
+        consumed. The exact Task and version observed during admission is then
+        claimed under the same AttemptRegistry coordination boundary. If no
+        Worker currently satisfies recovery admission, the Task stays queued.
         """
-        with self._attempts.coordination():
-            task = self._tasks.claim_next_task()
+        task = self._claim_next_schedulable_task()
         if task is None:
             return None
 
         try:
-            nodes = self._nodes.list_nodes()
+            nodes = self._recovery_eligible_nodes(
+                self._nodes.list_nodes()
+            )
             eligible = self._scheduler.evaluate(
                 nodes, task.request, now=self._now(),
             )
@@ -248,6 +319,173 @@ class ExecutionDispatcher:
                         if self._tasks.get_task(task.task_id).status is TaskStatus.FILTERING:
                             raise
             raise
+
+    def _claim_next_schedulable_task(self) -> TaskRecord | None:
+        with self._attempts.coordination():
+            admission = self.execution_admission_status()
+            if admission["paused"] and not (
+                admission["reason_code"] == _CONTROLLER_SHUTDOWN_ADMISSION_PAUSED
+                and _execution_operation_admitted()
+            ):
+                return None
+
+            recovery = self._recovery_admission
+            if recovery is None:
+                self._clear_queue_wait()
+                return self._tasks.claim_next_task()
+            if not recovery.active:
+                self._set_queue_wait(
+                    "recovery_admission_inactive", None,
+                )
+                return None
+
+            preview = self._tasks.preview_queued_head()
+            if preview is None:
+                self._clear_queue_wait()
+                return None
+            wait_reason = self._recovery_queue_wait_reason(preview)
+            if wait_reason is not None:
+                self._set_queue_wait(wait_reason, preview.task_id)
+                return None
+
+            claimed = self._tasks.claim_queued_task(
+                preview.task_id, preview.task_version,
+            )
+            if claimed is None:
+                # The queue head or Task version changed after preview; never
+                # consume a different Task to bypass the admission decision.
+                self._set_queue_wait("queue_head_changed", preview.task_id)
+                return None
+            self._clear_queue_wait()
+            return claimed
+
+    def _recovery_queue_wait_reason(
+        self, task: TaskRecord,
+    ) -> str | None:
+        recovery = self._recovery_admission
+        assert recovery is not None
+        nodes = self._nodes.list_nodes()
+        admitted_nodes = self._recovery_eligible_nodes(nodes)
+        if not admitted_nodes:
+            summary = recovery.status_summary(
+                node.identity.node_id for node in nodes
+            )
+            if summary["awaiting_drain_confirmation"]:
+                return "recovery_waiting_for_drain_confirmation"
+            if summary["awaiting_heartbeat"]:
+                return "recovery_waiting_for_worker_heartbeat"
+            return "recovery_waiting_for_worker"
+
+        eligible = self._scheduler.evaluate(
+            admitted_nodes, task.request, now=self._now(),
+        )
+        candidates, _resource_denials = self._resource_candidates(
+            eligible.candidates, task.request,
+        )
+        if not candidates:
+            return "waiting_for_eligible_worker"
+        scores = self._scorer.score_all(
+            candidates,
+            task.request,
+            reserved_gpu_memory_gb=self._reservations.reserved_gpu_memory_gb,
+        )
+        route = self._router.route(task.request, scores)
+        if route.selected is None:
+            return "waiting_for_scheduler_capacity"
+        return None
+
+    def _recovery_eligible_nodes(
+        self, nodes: Sequence[ComputeNode],
+    ) -> list[ComputeNode]:
+        recovery = self._recovery_admission
+        if recovery is None:
+            return list(nodes)
+        if not recovery.active:
+            return []
+        return [
+            node for node in nodes
+            if recovery.is_worker_eligible(node.identity.node_id)
+        ]
+
+    def _worker_recovery_eligible(self, worker_id: str) -> bool:
+        recovery = self._recovery_admission
+        if recovery is None:
+            return True
+        if not recovery.active:
+            return False
+        return recovery.is_worker_eligible(worker_id)
+
+    def _set_queue_wait(
+        self, reason_code: str, task_id: str | None,
+    ) -> None:
+        with self._queue_wait_lock:
+            self._queue_wait_reason = reason_code
+            self._queue_wait_task_id = task_id
+        self._notify_status()
+
+    def _clear_queue_wait(self) -> None:
+        with self._queue_wait_lock:
+            self._queue_wait_reason = None
+            self._queue_wait_task_id = None
+        self._notify_status()
+
+    def set_status_observer(
+        self, observer: Callable[[], None] | None,
+    ) -> None:
+        self._status_observer = observer
+
+    def _notify_status(self) -> None:
+        observer = self._status_observer
+        if observer is None:
+            return
+        try:
+            observer()
+        except Exception:
+            # Diagnostics must never affect scheduling correctness.
+            return
+
+    def queue_wait_status(self) -> dict[str, str | None]:
+        with self._queue_wait_lock:
+            return {
+                "reason_code": self._queue_wait_reason,
+                "task_id": self._queue_wait_task_id,
+            }
+
+    @property
+    def recovery_admission(self) -> RecoveryAdmission | None:
+        return self._recovery_admission
+
+    def execution_health_status(self) -> dict[str, object]:
+        """Return safe diagnostics for health and administrator surfaces."""
+        gate = self.execution_admission_status()
+        if self._attempts.requires_reconciliation:
+            state = "integrity_blocked"
+        elif gate["paused"]:
+            state = "shutting_down"
+        elif self._recovery_admission is not None:
+            summary = self._recovery_admission.status_summary(
+                node.identity.node_id
+                for node in self._nodes.list_nodes(refresh_runtime=False)
+            )
+            state = (
+                "waiting_for_workers"
+                if summary["eligible"] == 0
+                else "available"
+            )
+        else:
+            state = "available"
+        queue_wait = self.queue_wait_status()
+        return {
+            "state": state,
+            "execution_admission_paused": bool(gate["paused"]),
+            "execution_admission_reason": gate["reason_code"],
+            "recovery_admission_active": (
+                self._recovery_admission is not None
+                and self._recovery_admission.active
+            ),
+            "queue_waiting_reason": queue_wait["reason_code"],
+            "queue_head_task_id": queue_wait["task_id"],
+        }
 
     def _persist_attempt(self, mutate, persist, *, previous_status: AttemptStatus | None):
         """Run the durable write and publication under the coordination lock."""
@@ -382,21 +620,36 @@ class ExecutionDispatcher:
         return None if resource.eligible else resource.reason_code
 
     def get_execution_snapshot(self, task_id: str) -> ExecutionSnapshot:
-        """Read one task and its latest execution records under the writer guard."""
+        """Read one task and its latest execution records under the writer guard.
+
+        This is an administrator/maintenance read. It may fall back to the
+        separate historical index after a restart; Worker offer, Start, Result
+        and expiry paths never consult historical records.
+        """
         with self._attempts.coordination():
             task = self._tasks.get_task(task_id)
             attempt = self._attempts.get_for_task(task_id)
             receipt = (
                 self._attempts.get_receipt(attempt.attempt_id) if attempt is not None else None
             )
+            if attempt is None:
+                attempt = self._attempts.get_historical_for_task(task_id)
+                receipt = (
+                    self._attempts.get_historical_receipt(attempt.attempt_id)
+                    if attempt is not None else None
+                )
             return ExecutionSnapshot(task, attempt, receipt)
 
     def get_offer(self, task_id: str) -> ExecutionOffer | None:
         """Return the binding for a scheduled, unexpired attempt without task input."""
+        if self.execution_admission_paused:
+            return None
         with self._attempts.coordination():
             attempt = self._attempts.get_for_task(task_id)
             if (
                 attempt is None
+                or attempt.controller_epoch != self._attempts.controller_epoch
+                or not self._worker_recovery_eligible(attempt.worker_id)
                 or attempt.status is not AttemptStatus.OFFERED
                 or self._now() >= attempt.expires_at
             ):
@@ -415,6 +668,10 @@ class ExecutionDispatcher:
             or not _WORKER_ID.fullmatch(authenticated_worker_id)
         ):
             return None
+        if self.execution_admission_paused:
+            return None
+        if not self._worker_recovery_eligible(authenticated_worker_id):
+            return None
 
         with self._attempts.coordination():
             offers = self._attempts.list_offers_for_worker(authenticated_worker_id)
@@ -427,6 +684,7 @@ class ExecutionDispatcher:
             for attempt in offers:
                 if (
                     attempt.worker_id != authenticated_worker_id
+                    or attempt.controller_epoch != self._attempts.controller_epoch
                     or attempt.status is not AttemptStatus.OFFERED
                 ):
                     continue
@@ -480,9 +738,17 @@ class ExecutionDispatcher:
         with self._attempts.coordination():
             attempt = self._attempts.get_attempt(attempt_id)
             self._check_identity(attempt, task_id, worker_id)
+            self._require_current_attempt_epoch(attempt)
             wire = controller_epoch is not None
-            if wire and controller_epoch != attempt.controller_epoch:
+            if wire and (
+                controller_epoch != attempt.controller_epoch
+                or controller_epoch != self._attempts.controller_epoch
+            ):
                 raise ExecutionDenied("controller_epoch_mismatch")
+            if self.execution_admission_paused:
+                raise ExecutionDenied("recovery_admission_paused")
+            if not self._worker_recovery_eligible(attempt.worker_id):
+                raise ExecutionDenied("recovery_admission_required")
             if attempt.status is AttemptStatus.EXPIRED:
                 raise AttemptExpired("Execution attempt expired")
             task = (
@@ -610,7 +876,11 @@ class ExecutionDispatcher:
         with self._attempts.coordination():
             attempt = self._attempts.get_attempt(response.attempt_id)
             self._check_identity(attempt, response.task_id, worker_id)
-            if response.controller_epoch != attempt.controller_epoch:
+            self._require_current_attempt_epoch(attempt)
+            if (
+                response.controller_epoch != attempt.controller_epoch
+                or response.controller_epoch != self._attempts.controller_epoch
+            ):
                 raise ExecutionDenied("controller_epoch_mismatch")
 
             accepted = self._attempts.get_receipt(attempt.attempt_id)
@@ -892,6 +1162,11 @@ class ExecutionDispatcher:
             raise ExecutionDenied("task_mismatch")
         if worker_id != attempt.worker_id:
             raise ExecutionDenied("worker_mismatch")
+
+    def _require_current_attempt_epoch(self, attempt: ExecutionAttempt) -> None:
+        """Enforce current-index, attempt and Controller epochs at the boundary."""
+        if attempt.controller_epoch != self._attempts.controller_epoch:
+            raise ExecutionDenied("controller_epoch_mismatch")
 
     @staticmethod
     def _selection_matches(task: TaskRecord, attempt: ExecutionAttempt) -> bool:

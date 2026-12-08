@@ -8,7 +8,10 @@ from threading import Event
 
 import anyio
 
-from backend.services.execution import ExecutionDispatcher
+from backend.services.execution import (
+    ExecutionDispatcher,
+    execution_operation_admitted,
+)
 
 
 _logger = logging.getLogger(__name__)
@@ -113,10 +116,13 @@ class ExecutionRunner:
         )
 
     def _dispatch_if_active(self, operation: Callable[[], object]) -> object | None:
-        # Recheck after the offload has obtained a worker thread.
+        # Recheck after the offload has obtained a worker thread. The
+        # admission marker lets an operation already past this check finish
+        # during shutdown without allowing new scheduling.
         if self._stop_requested.is_set():
             return None
-        return operation()
+        with execution_operation_admitted():
+            return operation()
 
 
 def _log_failure(operation: str, error: Exception) -> None:

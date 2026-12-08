@@ -119,12 +119,12 @@ def completed_record(
         status=TaskStatus.COMPLETED,
         success=True,
         output=output if output is not None else {"answer": "ok"},
-        created_at=NOW,
+        created_at=record.created_at,
     )
     return record.with_updates(
         status=TaskStatus.COMPLETED,
         task_version=1,
-        finished_at=NOW,
+        finished_at=record.created_at,
         result=result,
     )
 

@@ -715,7 +715,7 @@ Export the real `TRUSTROUTE_LLM_*` variables before running to include the third
 | Worker repeatedly goes offline | Heartbeat interval/timeout or Controller clock issues; keep `WORKER_HEARTBEAT_INTERVAL` between 1 and 10 and `WORKER_HTTP_TIMEOUT` positive |
 | Port already in use | Start uvicorn on another port and update `WORKER_CONTROLLER_URL` in every Worker identity file |
 
-Remaining MVP limitations: in-memory task state only (no database), no public end-user submission portal/dashboard, no task cancellation API, Cloud LLM requests are single-shot (no retries/streaming/tools), and a Worker identity change requires a Controller restart because registered identities are fixed for the Controller process lifetime. Other production GPU/CUDA providers and LLM agent/tool features remain outside this stage. The Worker continues to require HTTPS for remote Controllers.
+Remaining MVP limitations: no public end-user submission portal/dashboard, Cloud LLM requests are single-shot (no retries/streaming/tools), and a Worker identity change requires a Controller restart because registered identities are fixed for the Controller process lifetime. Administrator-authenticated task cancellation is available through `POST /api/v1/tasks/{task_id}/cancel`; broader cancellation UX remains out of scope. Other production GPU/CUDA providers and LLM agent/tool features remain outside this stage. The Worker continues to require HTTPS for remote Controllers.
 
 ## Data classification and data permissions (Stage 4.3)
 
@@ -1345,11 +1345,10 @@ Stage 4.6.5.2 adds **repository-level atomic recovery** on top of the existing s
 tables. It does not migrate or recreate the schema, does not change the TaskCipher, Trust,
 Policy, Scheduler or Worker contracts, and does not add a second execution system.
 
-**Durable recovery is not activated in the production FastAPI lifespan in this stage.** The
-application continues to use the existing Task/Queue startup path. Stage 4.6.5.3 will hydrate
-the Task, Attempt, Receipt and reservation registries together and call this recovery entry point;
-multi-controller support, Worker reconnection/drain, automatic retry/redispatch and reservation
-restoration are not implemented here.
+**This section describes the repository-level recovery primitive.** It was not activated in the
+production FastAPI lifespan in Stage 4.6.5.2; Stage 4.6.5.3 (below) now calls it exactly once
+inside the authorized application lifespan before publishing recovered services. The older
+Task/Queue-only startup path is no longer used by the application lifespan.
 
 ### Recovery entry point and snapshot
 
@@ -1448,3 +1447,741 @@ Focused coverage lives in `tests/test_controller_recovery.py`; epoch tests remai
 `tests/test_controller_epoch.py`, and the persistence/database suites are
 `tests/test_persistence_tasks.py`, `tests/test_persistence_execution.py` and
 `tests/test_database.py`.
+
+## Recovered Controller startup & execution admission (Stage 4.6.5.3)
+
+Stage 4.6.5.3 activates the Stage 4.6.5.2 atomic recovery transaction inside the
+FastAPI lifespan. SQLite remains the source of truth. The old per-task restart
+mutation path (`TaskService.recover_from_repository`) is no longer called by the
+application lifespan; it remains available for direct repository/unit tests.
+
+### Unified startup sequence
+
+`create_app()` performs configuration validation only: it resolves the SQLite
+location, probes the database connection and validates/loads the Task
+encryption key. It does **not** rotate the Controller epoch, recover Tasks,
+close Attempts, mutate persisted Node Runtime state, hydrate recovered state or
+construct the execution stack.
+
+For each successful lifespan startup:
+
+1. the application-level lifecycle state claims startup ownership and rejects
+   overlapping/concurrent startup or startup during shutdown;
+2. for a file-backed database, an OS-exclusive single-Controller ownership lock
+   is acquired on a sibling `.controller.lock` file;
+3. the repository is opened and schema-initialized under that ownership;
+4. `SQLiteRepository.recover_controller_state()` runs **exactly once**;
+5. the committed `ControllerRecoverySnapshot` is retained;
+6. persisted Nodes are hydrated with Trust preserved and Runtime forced
+   `OFFLINE`;
+7. all recovered Tasks are hydrated into a fresh `TaskRegistry`, and only the
+   snapshot's safe QUEUED entries are restored into `TaskQueue` in their
+   original priority/sequence order;
+8. a new `AttemptRegistry` is created with the snapshot's committed epoch, and
+   all snapshot Attempts/Receipts are placed in separate historical indexes;
+9. a new empty `ResourceReservationRegistry` and the `ExecutionDispatcher` are
+   constructed;
+10. the recovered stack is validated and published together;
+11. per-Worker recovery admission state is installed and the `ExecutionRunner`
+   is started.
+
+There is no separate epoch rotation and no second AttemptRegistry construction
+for one startup. The runtime Dispatcher epoch equals the persisted epoch.
+
+### Node, Task, Queue and history hydration
+
+- Node identity, Trust status/version/allowed data classes/expiry and
+  diagnostic Runtime metadata are restored. Runtime is always OFFLINE until a
+  fresh authenticated heartbeat; stale monotonic heartbeat timers are cleared.
+  Recovered Runtime state is never treated as execution authorization.
+- Task records are reconstructed without lifecycle transitions, classification,
+  scheduling or Task-version increments. Historical encrypted results are
+  available only after successful TaskCipher authentication.
+- Interrupted Tasks returned by recovery are already terminal FAILED with
+  `controller_restart_execution_state_unknown`; they are never requeued or
+  retried automatically.
+- Historical Attempt and Receipt records preserve IDs, Task/Worker IDs,
+  original `controller_epoch`, terminal status, timestamps, result digests and
+  Receipt acceptance timestamps. They are never synthesized for legacy Tasks.
+
+### Current-epoch and historical execution indexes
+
+`AttemptRegistry` now has two deliberately separate scopes:
+
+- the current execution index, used by Worker offers, Start, Result, expiry and
+  reservations. It starts empty after recovery and contains only Attempts
+  eligible for the new Controller epoch;
+- a historical index, used only by explicit historical lookup methods and the
+  administrator task query path.
+
+Historical records never become Worker offers, Start/Result targets, expiry
+candidates or reservation owners. Old-epoch Start/Result requests therefore
+fail as unknown attempts instead of receiving a grant or mutating a historical
+Task. HMAC authentication and nonce handling are unchanged.
+
+### Administrator historical queries
+
+The existing administrator endpoints remain the only query surface:
+
+- `GET /api/v1/tasks/{task_id}` reads the recovered Task from `TaskService`;
+- `GET /api/v1/tasks/{task_id}/attempt` reads the current Attempt first and, for
+  an idle historical Task, the separate historical Attempt/Receipt index;
+- `GET /api/v1/tasks/{task_id}/result` returns the committed encrypted TaskResult
+  after decryption and the historical Receipt when one exists.
+
+Historical identifiers, result digests and acceptance timestamps are preserved.
+Legacy terminal Tasks with no Attempt or Receipt continue to return their
+compatible responses; execution history is not fabricated. Administrator
+authentication and response schemas are unchanged. No new HTTP endpoint was
+added.
+
+### Execution-admission gate (Stage 4.6.5.3 history)
+
+Stage 4.6.5.3 originally paused all recovered scheduling globally. Stage 4.6.5.5
+below replaces that temporary global pause with conservative per-Worker
+recovery admission and starts the normal Runner after publication. The global
+Dispatcher gate is retained only for shutdown and integrity protection.
+
+`ControllerRecoverySnapshot.interrupted_worker_ids` only lists Workers whose
+Attempts were closed by the **current** recovery call. On a later restart those
+Attempts are already CANCELLED, so the snapshot's list is empty, but the
+persisted Task restart error, selected Worker, and historical Attempt Worker ID
+are retained. The application exposes these as
+`recovery_status.suspected_interrupted_worker_ids` and keeps the historical
+Attempt/Receipt index available for Stage 4.6.5.5. This is evidence for drain
+admission, not proof that remote computation stopped.
+
+### Startup failure behavior and shutdown
+
+- A recovery validation failure or `ControllerRecoveryCommitUncertain` is never
+  published. The connection is closed, ownership is released, no execution
+  services are started, and the next startup must reopen and validate the
+  database. An uncertain commit is not reported as a confirmed rollback.
+- If Node, Task, Queue or historical-index hydration, Dispatcher construction,
+  service publication or Runner startup fails after the recovery commit, the
+  committed database state is retained but the incomplete in-memory stack is
+  discarded, the Runner is stopped if it started, the connection is closed and
+  ownership is released. A later startup reconciles the committed database
+  again; no compensation deletes committed history.
+- Startup while shutdown is in progress is rejected, as is concurrent startup
+  on the same application.
+- Shutdown pauses new scheduling/grants, lets already-admitted lifecycle work
+  drain through the existing Runner task group, stops the Runner, removes
+  `task_service`, `attempt_registry`, `execution_dispatcher`, `execution_runner`,
+  reservation/recovery references, closes SQLite, releases ownership and then
+  permits a later startup.
+
+### Single-Controller ownership
+
+The supported deployment remains one Controller process and one SQLite writer.
+For file-backed databases an OS-exclusive lock is held for the active lifespan;
+lock-file existence alone is not treated as ownership. The guard is not a
+distributed lock, consensus protocol or multi-Controller feature, and
+multi-Controller operation must not be advertised.
+
+### Remaining limitations
+
+- Controller-side recovery safety is **not** exactly-once distributed
+  execution. A new Controller epoch does not stop remote computation, a fresh
+  heartbeat does not prove an old execution stopped, and an empty reservation
+  registry does not prove physical GPU capacity is free.
+- There is no Worker drain confirmation/reconnection protocol, durable Worker
+  deduplication, automatic interrupted-Task retry/redispatch, reservation
+  restoration, SQLite Audit integration, dashboard, scheduler redesign or new
+  Worker protocol field in this stage.
+- The same-process `IdentityAuthenticator` nonce store survived application
+  lifespan re-entry before Stage 4.6.5.4; that gap is now closed by a fresh
+  challenge store per authorized startup. Complete Worker drain/reconnection
+  confirmation remains future work.
+
+Focused coverage lives in `tests/test_recovery_lifespan.py`; the existing
+lifecycle suite remains `tests/test_execution_lifespan.py`, and recovery/epoch
+tests remain `tests/test_controller_recovery.py` and
+`tests/test_controller_epoch.py`.
+
+## Worker execution isolation (Stage 4.6.5.4)
+
+Stage 4.6.5.4 closes the same-application lifespan nonce gap and enforces the
+current Controller epoch at the Worker execution authorization and mutation
+boundaries. It does not change the Worker HTTP protocol, HMAC canonicalization,
+Worker credentials, Trust state, TaskCipher, or SQLite schema version 1.
+
+### Nonce lifecycle isolation
+
+`IdentityAuthenticator` remains the owner of the in-memory challenge store, but
+the application installs a **fresh authentication service instance for every
+authorized lifespan**:
+
+- at startup preparation, the previous instance is invalidated and a new store
+  is created in the inactive state;
+- it stays inactive while ownership, recovery, hydration and service
+  construction are in progress, so challenges cannot be issued against a
+  partially initialized stack;
+- it is activated only during the synchronous automatic service publication
+  step, after the recovered stack has been validated;
+- at shutdown the old/current store is invalidated before admitted lifecycle
+  work drains, and it is invalidated again during teardown;
+- startup failure leaves the store inactive and no service stack published.
+
+Registration, heartbeat and all Worker execution purposes share this lifecycle
+store. Old nonces/challenges fail after restart or repeated lifespan entry.
+Consumed nonces remain rejected. Fresh current-lifecycle challenges use the
+existing TTL, purpose binding, identity binding, capacity limits and HMAC
+verification without modification. Challenge/nonce material is never persisted.
+
+### Current-epoch execution isolation
+
+Worker execution authorization now requires all of the following at the
+Dispatcher boundary:
+
+```text
+request.controller_epoch == attempt.controller_epoch
+                        == active AttemptRegistry.controller_epoch
+```
+
+The active epoch is the committed epoch injected from the recovery snapshot.
+The check is applied in addition to current-index Attempt lookup, authenticated
+Worker identity, Task binding, selected trust version, status, deadline and
+reservation checks. It does not rely only on comparing a request epoch with an
+arbitrarily retrieved historical Attempt.
+
+AttemptRegistry retains separate current and historical indexes:
+
+- Worker Offer, Start, Result, expiry and reservation paths use the current
+  index only;
+- historical Attempts/Receipts are administrator-readable only and never become
+  active offers, Start targets, Result targets, expiry candidates or reservation
+  owners;
+- historical records are not inserted into current execution indexes merely to
+  make administrator queries work.
+
+### Start and Result rejection rules
+
+- An old proof/nonce fails authentication (HTTP 401) because the previous
+  challenge store was invalidated.
+- A fresh valid proof targeting a historical Attempt fails execution lookup
+  (HTTP 404), so a new authentication proof cannot re-authorize old work.
+- An incorrect request epoch on a known current Attempt is rejected with the
+  existing 409 semantics.
+- A Worker attempting another Worker's current Attempt is rejected without
+  business-state mutation, payload release, Receipt exposure or reservation
+  change.
+- Unknown historical Attempt IDs may continue returning 404.
+- Matching current-epoch duplicate Results return the original Receipt;
+  conflicting digests are rejected; cancelled/expired Attempts cannot accept a
+  first late Result. Historical Receipts are never returned to a Worker request
+  merely because the digest matches.
+
+### Administrator historical access
+
+The existing administrator task, attempt and result endpoints continue to serve
+historical state from the separate historical indexes. Historical Task results
+are available only after authenticated TaskCipher decryption. Original Attempt
+IDs, Worker IDs, controller epochs, result digests and Receipt acceptance
+timestamps remain unchanged. Administrator authentication remains required.
+
+### Temporary gate and lifecycle replacement
+
+Historical Attempts/Receipts remain available to administrators. The temporary
+global pause described for the earlier stages was replaced in Stage 4.6.5.5 by
+per-Worker recovery admission.
+
+Shutdown continues to use the existing admitted-operation drain mechanism. Old
+service references cannot mutate the newly published lifecycle; the new
+lifecycle receives a new authentication store and new epoch-scoped execution
+stack. Concurrent lifespan startup remains rejected, and startup during
+shutdown remains rejected.
+
+### Worker behavior after a definitive Result rejection
+
+The current Worker execution loop treats a definitive rejection of a pending
+Result as a terminal local stop reason and retains the pending snapshot in
+memory. A Worker that receives a 401/404/409 for an old pending Result may
+therefore stop its existing execution loop according to current Worker
+implementation; this stage does not change Worker retry behavior or
+automatically discard pending results.
+
+Safe operator handling:
+
+1. Keep the affected Worker process and its logs/pending-result state available.
+2. Do not replay an old Result as if it belonged to the new Controller epoch.
+3. Inspect the Controller historical Task, Attempt and Receipt state, and
+   determine whether the remote computation may still be running.
+4. Drain or terminate the old Worker/computation through the operator process;
+   a rejected Result does **not** itself stop remote computation.
+5. Start a fresh Worker lifecycle only after old execution and pending-result
+   ambiguity have been handled.
+
+This is Controller-side execution isolation, not exactly-once distributed
+execution and not proof that remote computation has stopped.
+
+### Remaining limitations
+
+- No Worker drain confirmation protocol, automatic reconnection orchestration,
+  durable Worker-side deduplication, automatic Task retry/redispatch, GPU
+  reservation recovery, SQLite Audit integration, dashboard or distributed
+  Controller support.
+- No new Worker protocol fields or credentials and no schema migration.
+- Per-Worker recovery admission is intentionally conservative and manual for
+  this stage; no permanent drain allowlist or cryptographic drain proof exists.
+
+Focused coverage lives in `tests/test_worker_epoch_isolation.py`; authentication
+and Worker API suites remain `tests/test_identity.py`,
+`tests/test_worker_challenge_api.py`, `tests/test_worker_poll_api.py`,
+`tests/test_worker_start_api.py`, `tests/test_worker_result_api.py` and
+`tests/test_worker_http_e2e.py`.
+
+## Per-Worker recovery admission & resource recovery (Stage 4.6.5.5)
+
+Stage 4.6.5.5 removes the temporary global recovery scheduling pause and
+replaces it with a conservative **per-Worker recovery admission** layer. The
+normal `ExecutionRunner` starts after a successful recovery. SQLite schema v1,
+the Worker HTTP/HMAC protocol, TaskCipher, Trust/Runtime enums and the existing
+Scheduler, TaskQueue, Dispatcher and ResourceReservationRegistry are reused
+without parallel implementations.
+
+### Recovery admission architecture
+
+`backend/services/recovery_admission.py` owns a lifecycle-scoped admission
+state per Worker:
+
+- `WAITING_FOR_HEARTBEAT` — no fresh authenticated heartbeat has been observed
+  in this Controller lifecycle, or a drain confirmation still requires a
+  heartbeat received after the confirmation;
+- `WAITING_FOR_DRAIN_CONFIRMATION` — retained historical evidence indicates the
+  Worker may still be running work from an earlier Controller lifecycle;
+- `ELIGIBLE` — recovery admission permits the Worker to be evaluated by the
+  existing security and resource policy.
+
+`ELIGIBLE` is **not** Trust, Runtime, policy, capability or resource
+authorization. Recovery admission is independent of `TrustStatus`,
+`RuntimeStatus`, `TaskStatus` and `AttemptStatus`, and it never overrides an
+existing denial. A Worker can execute only when recovery admission, Trust,
+Runtime, data classification, capability, GPU/resource and Worker authentication
+checks all pass.
+
+### Historical interruption evidence
+
+Isolation is derived conservatively from the committed recovery snapshot rather
+than only from `ControllerRecoverySnapshot.interrupted_worker_ids`:
+
+- Workers whose active Attempts were closed by the current recovery call;
+- selected Workers and Attempt Workers for persisted Tasks carrying
+  `controller_restart_execution_state_unknown`;
+- retained historical Attempts associated with those interrupted Tasks;
+- any historical Attempt with a start timestamp and no committed Receipt,
+  because it may represent remote execution that was never conclusively
+  completed, cancelled or expired at the Worker;
+- legacy interrupted Tasks with no complete Attempt record, where the selected
+  Worker is isolated because the evidence cannot establish that execution never
+  started.
+
+A Worker with only valid completed historical Tasks is not isolated. Historical
+Task, Attempt and Receipt records are never mutated to store admission state.
+Because the interruption evidence stays in the committed Task/Attempt history,
+a second restart still identifies the same unresolved Worker even though the
+previous Attempt is already `CANCELLED`.
+
+### Worker reconnection and fresh heartbeat
+
+Recovered Nodes keep identity and Trust, but Runtime is restored `OFFLINE` and
+old monotonic heartbeat timers are discarded. A recovered Worker must:
+
+1. reconnect using its existing identity and credentials;
+2. authenticate successfully in the new Controller lifecycle;
+3. send a valid current-lifecycle heartbeat;
+
+The existing runtime heartbeat route records the Controller-observed heartbeat
+generation in recovery admission after HMAC verification and Runtime update.
+Historical heartbeat timestamps and old ONLINENESS are diagnostic only.
+Re-registration, Trust approval, GPU utilization, available memory, old Attempt
+expiry, Controller restart or a new Controller epoch cannot clear unresolved
+drain isolation.
+
+For a non-isolated Worker, the first fresh heartbeat makes recovery admission
+eligible. For an isolated Worker, a fresh heartbeat before drain confirmation
+still leaves it in `WAITING_FOR_DRAIN_CONFIRMATION`; a heartbeat after
+confirmation is required.
+
+### Administrator drain confirmation
+
+The narrow authenticated endpoints are:
+
+```text
+GET  /api/v1/recovery/status
+POST /api/v1/recovery/workers/{worker_id}/confirm-drained
+```
+
+`GET /api/v1/recovery/status` returns the active epoch, execution health,
+queue waiting reason, recovered queued Task count, aggregate admission counts
+and per-Worker admission states (never Task payloads or secrets). The
+confirmation request is:
+
+```text
+POST /api/v1/recovery/workers/{worker_id}/confirm-drained
+Authorization: Bearer <administrator-token>
+Content-Type: application/json
+
+{
+  "controller_epoch": "<current-controller-epoch-uuid>",
+  "confirmed": true,
+  "reason": "old worker process stopped by operator"
+}
+```
+
+`confirm_drained: true` or `drain_confirmed: true` is accepted as an alternative
+explicit confirmation field. The operation:
+
+- requires administrator authentication (Worker HMAC credentials cannot
+  confirm themselves);
+- validates the Worker exists;
+- validates the request Controller epoch equals the active epoch;
+- requires the Worker to be under recovery isolation;
+- rejects a Worker with conflicting active current-epoch execution;
+- records an in-memory, current-lifecycle confirmation;
+- returns `waiting_for_heartbeat` and requires a new authenticated heartbeat
+  received after the confirmation;
+- is idempotent for repeated confirmations in the same epoch and does not reset
+  a heartbeat requirement already satisfied.
+
+The Controller relies on the operator's attestation. This is not cryptographic
+proof that remote computation stopped, and it does not change Trust. A revoked
+or expired Worker remains unauthorized by the existing policy layer even if
+recovery admission becomes eligible.
+
+Confirmations are **not persisted** and are scoped to the current Controller
+lifecycle. SQLite schema v1 is unchanged and no permanent drain allowlist
+exists. After a restart, unresolved historical evidence is derived again and a
+new administrator confirmation plus new heartbeat are required.
+
+Example diagnostic check using placeholder credentials:
+
+```text
+curl -H "Authorization: Bearer $TRUSTROUTE_ADMIN_TOKEN" \
+  http://127.0.0.1:8000/health
+```
+
+Health returns aggregate counts only, never Worker payloads, Task payloads,
+secrets, HMAC material or administrator tokens.
+
+### Recovery queue admission and head-of-line waiting
+
+When recovered history exists, `ExecutionDispatcher.schedule_next()` uses a
+pre-claim admission check for the actual queue head:
+
+1. read the highest-priority pending Task without consuming it;
+2. identify currently recovery-eligible Workers;
+3. exclude isolated Workers before Scheduler policy/scoring;
+4. apply existing Trust, Runtime, data classification, capability and GPU
+   resource checks through the existing Scheduler/resource helpers;
+5. if no Worker can currently schedule the Task, leave it QUEUED with its
+   original queue entry, version and FIFO sequence;
+6. otherwise claim that exact Task ID and version under the existing
+   AttemptRegistry coordination boundary.
+
+If the queue head or Task version changes between preview and claim, the claim
+returns without consuming a different Task. The original atomic
+`QUEUED -> FILTERING` transition and priority DESC/sequence ASC ordering are
+preserved. No Attempt or reservation is created while recovery admission is
+waiting.
+
+For this MVP, strict head-of-line ordering is preserved: an unavailable or
+permanently incompatible queue-head Task may temporarily delay later Tasks.
+Administrators can cancel a blocked Task through the admin-authenticated
+`POST /api/v1/tasks/{task_id}/cancel` endpoint added in Stage 4.6.5.6, using the
+existing optimistic-version cancellation semantics. Permanent policy versus
+temporary recovery unavailability is not
+always distinguishable safely, so recovered-mode admission remains
+conservative and leaves the Task queued instead of converting a temporary
+condition into a REJECTED Task. Fresh empty databases and non-persistent mode
+retain the previous claim/rejection behavior.
+
+### Scheduler, Offers, Start, GPU and reservations
+
+- Recovery-isolated Workers are excluded from Scheduler candidate evaluation
+  before scoring, not merely down-scored.
+- Offers are suppressed for non-admission-eligible Workers, and Start
+  authorization rechecks recovery admission as defense in depth.
+- Isolated Workers cannot receive current-epoch reservations, Offers or Start
+  grants.
+- A safe admitted Worker receives a new current-epoch `ResourceReservation`
+  using its fresh Runtime metrics and the existing GPU-memory checks.
+- Old reservations are not restored; the new lifecycle starts with an empty
+  current reservation registry.
+- Old Results cannot release or create current reservations, and Stage 4.4/4.5
+  and Stage 4.6.4.1 reservation/Receipt guarantees are unchanged.
+- Empty logical reservations still do not prove remote GPU capacity is free.
+
+### Runner, diagnostics and failure behavior
+
+The normal ExecutionRunner starts after successful recovery and service
+publication. If no Worker is currently eligible, scheduling returns without
+consuming the queue and the Runner waits using its existing tick interval; no
+busy loop or new background daemon is introduced. Heartbeats and confirmations
+do not reopen a Dispatcher disabled by a publication/integrity fault.
+
+`app.state.recovery_status` and authenticated administrator responses expose
+safe recovery diagnostics. `/health` exposes only aggregate, non-detailed
+fields:
+
+- `execution_state`: `available`, `waiting_for_workers`, `shutting_down`,
+  `integrity_blocked` or `unavailable`;
+- `execution_paused`: true only for shutdown/integrity global admission, not
+  normal per-Worker recovery waiting;
+- `recovered_queued_task_count`;
+- `recovery_admission`: active flag, controller epoch, total Workers, awaiting
+  heartbeat, awaiting drain confirmation, recovery-eligible and isolated
+  counts;
+- `queue_waiting_reason`: safe reason such as
+  `recovery_waiting_for_drain_confirmation`,
+  `recovery_waiting_for_worker_heartbeat`,
+  `waiting_for_eligible_worker` or `waiting_for_scheduler_capacity`.
+
+No detailed Worker/Task execution history, raw payload, prompt, key, secret,
+signature or admin token is exposed through unauthenticated health.
+
+The existing startup ownership guard, commit-uncertainty handling, shutdown
+admission gate, authentication lifecycle isolation, Worker epoch isolation and
+resource publication safety remain intact. Shutdown invalidates recovery
+admission and confirmation state after admitted work drains, before database
+close and ownership release.
+
+### Worker reconnection / recovery procedure
+
+1. Identify the Controller-interrupted Worker from historical Tasks/Attempts
+   and recovery diagnostics.
+2. Inspect Controller historical Task, Attempt and Receipt state for the
+   interrupted execution.
+3. Stop the previous Worker process or verify through the deployment's
+   process-management tooling that all relevant work has drained. Do not
+   terminate unrelated processes.
+4. Ensure the old Worker process cannot resume the interrupted execution.
+5. Submit the administrator drain confirmation bound to the current epoch.
+6. Reconnect the Worker through its existing registration identity.
+7. Wait for a new authenticated heartbeat in the current lifecycle.
+8. Verify recovery admission reports eligible. Recovery-eligible is not
+   automatically schedulable; Trust/Runtime/policy/resource checks still apply.
+9. Allow only new current-epoch Tasks. Old pending Results are not replayed and
+   old interrupted Tasks are not automatically retried.
+
+The exact process-management commands are deployment-specific; the Controller
+does not discover or terminate arbitrary Worker processes.
+
+### Remaining limitations
+
+- No automatic interrupted Task retry/resumption, Worker-side durable
+  deduplication, Worker drain protocol, distributed exactly-once execution,
+  persistent GPU reservations, hardware GPU isolation, permanent drain
+  allowlist, SQLite Audit integration, dashboard or distributed Controller
+  support.
+- Administrator drain confirmation is an operator attestation, not proof that
+  remote computation stopped.
+- Confirmations are lifecycle-scoped; a later restart requires fresh isolation
+  derivation, a new confirmation and a new heartbeat.
+- Strict head-of-line queue admission may delay later Tasks while the head Task
+  is temporarily or permanently unschedulable.
+- If historical interruption evidence contains no recoverable Worker identity
+  at all, recovery admission cannot attribute the risk to a specific Worker;
+  such evidence remains visible in recovery diagnostics but is not converted
+  into an arbitrary global pause.
+- A Worker receiving a definitive rejection for an old pending Result may stop
+  its existing execution loop and retains the pending snapshot in memory, as
+  documented above. Rejecting that Result does not itself stop remote
+  computation.
+
+Focused coverage lives in `tests/test_recovery_admission.py`; adjacent coverage
+is in `tests/test_recovery_lifespan.py`, `tests/test_worker_epoch_isolation.py`,
+`tests/test_controller_recovery.py`, `tests/test_persistence_execution.py` and
+`tests/test_execution_lifespan.py`.
+
+## Process-level crash recovery validation (Stage 4.6.5.6)
+
+Stage 4.6.5.6 validates the complete Controller restart recovery architecture
+with independent Controller processes and temporary file-backed SQLite
+databases. It adds no new recovery architecture; the tests drive the existing
+production lifespan, repository transactions, recovery transaction, Task and
+Attempt registries, Scheduler, Dispatcher, ownership guard, Worker HTTP APIs and
+per-Worker recovery admission.
+
+### Real process harness
+
+- `tests/test_controller_crash_recovery.py` is the integration suite.
+- `tests/crash_recovery_child.py` is test-only infrastructure. It runs the real
+  `create_app()` lifespan under Uvicorn with a temporary SQLite URL, test
+  credentials and test task-encryption key.
+- The child writes an atomic readiness file only after the production lifespan
+  has completed startup and the ASGI server accepts connections. The parent
+  waits on that file and a `/health` response; it does not use fixed sleeps for
+  readiness.
+- Uvicorn binds `127.0.0.1` port 0, so each child uses an isolated ephemeral
+  port. Every child is killed in a `finally` cleanup path and waited for.
+- Test-only wrappers intercept existing persistence/publication boundaries.
+  Abrupt failure uses `os._exit` or the parent's `Popen.kill()`; normal Python
+  `finally` blocks, repository close, FastAPI shutdown, Runner cleanup and
+  ownership release do not run in those processes.
+- No production HTTP endpoint, environment switch or debug mode was added for
+  crash injection.
+- Tests never use the project database, real Worker credentials, real LLM keys
+  or the live project `.env` for child configuration. Temporary DB, audit and
+  encryption files live under pytest's temporary directory.
+
+### Crash mechanism and SQLite durability
+
+The process harness covers:
+
+- abrupt parent-initiated process termination of a live Controller;
+- `os._exit` immediately after the durable `QUEUED -> FILTERING` claim;
+- `os._exit` after the Task/Attempt scheduling transaction commits;
+- `os._exit` after the Start transaction commits;
+- `os._exit` after provisional Result transaction writes but before COMMIT;
+- `os._exit` after the Result transaction commits but before in-memory
+  publication and the HTTP response;
+- `os._exit` at every existing recovery checkpoint: after read, after the first
+  active Attempt close, after the first interrupted Task update, after queue
+  cleanup, before epoch rotation, and after epoch rotation but before commit;
+- `os._exit` after recovery COMMIT but before service publication;
+- process startup rejection where a second Controller cannot acquire ownership;
+- abrupt ownership-holder death and replacement startup.
+
+SQLite WAL with `synchronous=FULL` is used by the production database layer. A
+pre-commit process death therefore leaves no partially committed transaction:
+the next reopen observes the old committed Task, Attempt, Receipt, queue and
+`controller_state` rows. A post-commit death leaves the complete atomic
+transaction durable. Tests do not claim proof against every possible physical
+power-loss, filesystem-cache, storage-device or network-filesystem failure.
+
+### Crash scenario matrix
+
+- **C1 safe queued Task:** the original Task ID, version, priority, creation
+  timestamp and queue row/sequence survive process death. The replacement
+  Controller rotates epoch and leaves the Task `QUEUED` until an eligible
+  Worker heartbeat; no duplicate Task or queue row is created.
+- **C2 FILTERING Task:** death after the durable claim leaves a `FILTERING`
+  Task. Recovery marks it `FAILED` with
+  `controller_restart_execution_state_unknown`, removes obsolete queue state,
+  creates no Attempt/Receipt, and never retries it.
+- **C3 SCHEDULED Task:** the durable OFFERED Attempt is preserved as
+  `CANCELLED`, the Task becomes `FAILED` with the restart code, and no old
+  Offer, Start grant, reservation or automatic dispatch is restored.
+- **C4 RUNNING Task:** the durable RUNNING Attempt is preserved as
+  `CANCELLED`, the Task becomes `FAILED`, the affected Worker is
+  recovery-isolated, and the interrupted Task is never dispatched again.
+- **D1 Result before commit:** provisional Receipt, terminal Attempt and
+  encrypted TaskResult writes are rolled back. Recovery conservatively closes
+  the still-RUNNING historical Attempt and fails the Task; no Receipt or result
+  is fabricated and no retry occurs.
+- **D2 Result after commit:** the terminal Task, Attempt, encrypted TaskResult,
+  Receipt, result digest, acceptance timestamp, Task version and Controller
+  epoch are preserved across recovery. Administrator result retrieval returns
+  the committed result. An old Worker Result retry cannot create a second
+  Receipt or overwrite the saved result.
+- **E recovery checkpoints:** every pre-commit checkpoint leaves the complete
+  prior database unchanged. Death after recovery COMMIT leaves the committed
+  recovery durable; the next startup validates it, rotates epoch again, keeps
+  already-reconciled terminal versions stable, preserves receipts and does not
+  redispatch interrupted work.
+- **F ownership:** a second real Controller process using the same database is
+  rejected before recovery mutations; epoch, Tasks, Runtime and history remain
+  unchanged. After abrupt owner death, the OS lock is released and a replacement
+  Controller recovers normally even though the lock file remains. Equivalent
+  absolute/`..` database path spellings resolve to the same ownership identity.
+- **G Worker epoch isolation:** old challenge nonces fail after replacement;
+  fresh HMAC authentication succeeds but does not authorize historical Start or
+  Result requests for old Attempts; wrong-Worker ownership is rejected;
+  historical Attempts never enter current Offer/expiry indexes; administrator
+  history remains available.
+- **H recovery admission:** recovered Workers begin OFFLINE and require fresh
+  heartbeats. A Worker with no unresolved execution becomes eligible; a Worker
+  with an interrupted RUNNING Attempt remains drain-isolated until administrator
+  confirmation plus a later heartbeat. Workers cannot confirm their own drain.
+  GPU metrics do not clear isolation. A compatible Worker can receive tasks
+  while another Worker remains isolated. Interrupted historical Tasks are never
+  requeued.
+- **I repeated restarts:** three successive Controller lifecycles generate new
+  epochs, preserve completed results and Receipts byte-for-byte, keep closed
+  interrupted Task/Attempt history and versions stable, create no duplicate
+  queue entries or execution attempts, retain isolation evidence, and require a
+  new current-epoch confirmation instead of reusing an earlier one.
+- **J queue/resource recovery:** before an eligible heartbeat, recovered queue
+  head versions/sequences remain unchanged and no Attempt or reservation is
+  allocated. After eligibility, priority/FIFO claims occur exactly once, new
+  Attempts use the current epoch, reservations are allocated for the current
+  attempt, Start authorization is enforced, and successful terminal results
+  release the reservation. A blocked head can be cancelled by the
+  administrator and then the next Task proceeds.
+- **K startup failure:** corrupt encrypted records and commit uncertainty fail
+  startup without publishing services or starting a Runner; committed history
+  is not deleted; ownership and database resources are released; a subsequent
+  legitimate startup succeeds after the fault is corrected.
+
+### Heartbeat / drain-confirmation ordering correction
+
+Stage 4.6.5.6 identified and fixed a real race in the Stage 4.6.5.5 heartbeat
+path. Runtime publication could complete before the admission callback, so an
+administrator confirmation could land between Runtime update and admission
+recording. A heartbeat accepted before confirmation could then be recorded after
+confirmation and incorrectly satisfy the post-confirmation heartbeat rule.
+
+Heartbeats now reserve a Controller-observed generation at receipt, after HMAC
+authentication and before Runtime publication, and complete that generation
+after Runtime update. Drain confirmation captures the latest reserved
+generation. Therefore:
+
+- a heartbeat that begins before confirmation and completes afterward does not
+  satisfy the post-confirmation requirement;
+- a heartbeat that begins after confirmation and completes normally does;
+- scheduling sees no admission bypass while confirmation and a delayed heartbeat
+  completion race.
+
+The process test uses file markers to hold the delayed completion across an
+actual administrator confirmation and verifies the queue remains blocked.
+
+### Administrator queue cancellation
+
+`POST /api/v1/tasks/{task_id}/cancel` is administrator-authenticated and takes
+`{"expected_version": <non-negative integer>}`. It calls the existing
+`ExecutionDispatcher.cancel()` semantics, returns the updated Task view with
+`Cache-Control: no-store`, and maps stale versions/illegal transitions to 409.
+It changes no scheduling policy, does not retry interrupted work and does not
+bypass recovery admission.
+
+### Supported guarantees and explicit non-guarantees
+
+Supported:
+
+- atomic Controller recovery across abrupt process death on the tested
+  Windows/local-file SQLite deployment;
+- no partial commit from an interrupted recovery or Result transaction;
+- durable preservation of already-committed Tasks, Attempts, Receipts, results,
+  queue entries and Controller epochs;
+- Controller-side single-process ownership using the OS lock;
+- Controller-side prevention of redispatch of interrupted Task IDs;
+- current-epoch-only Attempts, Offers, Starts, Results and reservations;
+- lifecycle-scoped per-Worker admission and administrator confirmation.
+
+Not guaranteed:
+
+- exactly-once distributed execution;
+- physical power-loss/storage-device durability or network-filesystem locks;
+- automatic termination of remote Worker computation;
+- automatic retry/resumption of interrupted Tasks;
+- Worker-side durable deduplication or an automatic drain protocol;
+- persistent resource reservations or distributed Controller consensus.
+
+An interrupted or cancelled remote computation must be assumed possibly still
+running until the operator terminates/drains it. Administrator drain
+confirmation is an operator attestation, not cryptographic proof.
+
+### Stage 4.6.5.6 focused files
+
+- `tests/test_controller_crash_recovery.py`
+- `tests/crash_recovery_child.py` (test-only subprocess harness)
+- `backend/api/routes_tasks.py` and `backend/models/task_api.py` for the
+  administrator cancellation surface
+- `backend/api/routes_runtime.py` and `backend/services/recovery_admission.py`
+  for the heartbeat generation boundary correction
+- `tests/test_recovery_admission.py` for the in-process generation-boundary
+  regression
+
+The Stage 4.6.5.6 suite uses the established crash-recovery subprocess matrix;
+it does not create a second recovery implementation in test code.

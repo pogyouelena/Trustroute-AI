@@ -31,15 +31,18 @@ from backend.models.task_api import (
     MAX_CAPABILITIES,
     SUPPORTED_TASK_TYPES,
     TaskAttemptResponse,
+    TaskCancelRequest,
     TaskResultResponse,
     TaskStatusResponse,
     TaskSubmitRequest,
 )
 from backend.security.admin_auth import require_admin
 from backend.security.classifier import ClassificationLimitExceeded
+from backend.services.attempt_registry import AttemptConflict
 from backend.services.execution import ExecutionDispatcher
-from backend.tasks.registry import TaskNotFound
+from backend.tasks.registry import TaskNotFound, TaskVersionConflict
 from backend.tasks.service import TaskService
+from backend.tasks.state_machine import InvalidTaskTransition
 
 
 router = APIRouter(prefix="/api/v1/tasks", tags=["Tasks"])
@@ -265,6 +268,46 @@ def get_task(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task not found",
+        ) from None
+
+    response.headers.update(_NO_STORE)
+    return TaskStatusResponse.from_record(record)
+
+
+@router.post(
+    "/{task_id}/cancel",
+    response_model=TaskStatusResponse,
+    status_code=status.HTTP_200_OK,
+    responses={
+        401: {"description": "Admin authentication required"},
+        404: {"description": "Task not found"},
+        409: {"description": "Task cancellation conflict"},
+        422: {"description": "Invalid cancellation request"},
+        503: {"description": "Execution services are unavailable"},
+    },
+)
+def cancel_task(
+    task_id: Annotated[str, Path(min_length=1, max_length=128)],
+    payload: TaskCancelRequest,
+    response: Response,
+    dispatcher: Annotated[
+        ExecutionDispatcher, Depends(get_execution_dispatcher)
+    ],
+    _admin_id: Annotated[str, Depends(require_admin)],
+) -> TaskStatusResponse:
+    """Cancel a Task (including a blocked recovered queue head) by admin."""
+
+    try:
+        record = dispatcher.cancel(task_id, payload.expected_version)
+    except TaskNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found",
+        ) from None
+    except (TaskVersionConflict, InvalidTaskTransition, AttemptConflict):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task cancellation conflicts with current state",
         ) from None
 
     response.headers.update(_NO_STORE)

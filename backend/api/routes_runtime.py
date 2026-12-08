@@ -13,6 +13,7 @@ from backend.monitoring.heartbeat import (
     HeartbeatRequest,
     verify_heartbeat
 )
+from backend.services.recovery_admission import RecoveryAdmissionInactive
 
 
 router = APIRouter(
@@ -98,6 +99,21 @@ def receive_heartbeat(
             detail="Heartbeat authentication failed"
         )
 
+    # Reserve the Controller-observed heartbeat boundary immediately after
+    # authentication. Runtime publication and admission completion happen
+    # afterward, so a heartbeat accepted before drain confirmation cannot be
+    # reordered into a post-confirmation heartbeat by a delayed completion.
+    admission = getattr(request.app.state, "recovery_admission", None)
+    heartbeat_generation: int | None = None
+    if admission is not None:
+        try:
+            heartbeat_generation = admission.begin_heartbeat(payload.node_id)
+        except RecoveryAdmissionInactive:
+            raise HTTPException(
+                status_code=409,
+                detail="Recovery admission is not active",
+            ) from None
+
     # Update runtime only after authentication
     try:
 
@@ -112,5 +128,19 @@ def receive_heartbeat(
             status_code=404,
             detail="Node not found"
         ) from None
+
+    if admission is not None and heartbeat_generation is not None:
+        try:
+            admission.complete_heartbeat(
+                payload.node_id, heartbeat_generation,
+            )
+        except RecoveryAdmissionInactive:
+            raise HTTPException(
+                status_code=409,
+                detail="Recovery admission is not active",
+            ) from None
+        refresh = getattr(request.app.state, "refresh_recovery_status", None)
+        if callable(refresh):
+            refresh()
 
     return node

@@ -191,6 +191,58 @@ class TaskService:
                 return claimed
             return None
 
+    def preview_queued_head(self) -> TaskRecord | None:
+        """Return the current queue-head Task without consuming or mutating it.
+
+        Stale queue entries whose Task is no longer QUEUED are discarded while
+        the service lock is held. The returned record is a detached snapshot and
+        must be revalidated by ``claim_queued_task``.
+        """
+        with self._lock:
+            while (entry := self._queue.peek()) is not None:
+                current = self._queued_record(entry.task_id)
+                if current is None:
+                    self._queue.remove(entry.task_id)
+                    continue
+                return current
+            return None
+
+    def claim_queued_task(
+        self,
+        task_id: str,
+        expected_version: int,
+    ) -> TaskRecord | None:
+        """Claim a specific queue-head Task after a recovery admission preview.
+
+        Returns None instead of consuming a different Task when the head or its
+        version changed between preview and claim.
+        """
+        with self._lock:
+            entry = self._queue.peek()
+            if entry is None or entry.task_id != task_id:
+                return None
+            current = self._queued_record(task_id)
+            if current is None:
+                self._queue.remove(task_id)
+                return None
+            if current.task_version != expected_version:
+                return None
+            try:
+                claimed = self._registry.transition_task(
+                    task_id, current.task_version, TaskStatus.FILTERING,
+                )
+            except (TaskNotFound, TaskVersionConflict, InvalidTaskTransition):
+                if self._queued_record(task_id) is None:
+                    self._queue.remove(task_id)
+                return None
+            except Exception:
+                if self._queued_record(task_id) is not None:
+                    raise
+                self._queue.remove(task_id)
+                return None
+            self._queue.remove(task_id)
+            return claimed
+
     def transition_task(
         self,
         task_id: str,

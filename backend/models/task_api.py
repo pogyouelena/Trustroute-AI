@@ -60,6 +60,14 @@ class TaskSubmitRequest(BaseModel):
     max_latency_ms: float | None = Field(default=None, ge=0, strict=True)
 
 
+class TaskCancelRequest(BaseModel):
+    """Administrator cancellation of one Task using optimistic concurrency."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(ge=0, strict=True)
+
+
 class TaskStatusResponse(BaseModel):
     """Detached, non-sensitive view of one task record."""
 

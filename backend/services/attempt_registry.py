@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from threading import RLock
@@ -61,6 +61,11 @@ class AttemptRegistry:
         self._offered_by_worker: dict[str, dict[UUID, None]] = {}
         self._latest_by_task: dict[str, UUID] = {}
         self._receipts: dict[UUID, ResultReceipt] = {}
+        # Historical execution is deliberately separate from every current-
+        # epoch lookup used by Worker offers, Start, Result and expiry.
+        self._historical_attempts: dict[UUID, ExecutionAttempt] = {}
+        self._historical_receipts: dict[UUID, ResultReceipt] = {}
+        self._historical_latest_by_task: dict[str, UUID] = {}
         self._repository = repository
         self._publication_failed = False
 
@@ -103,6 +108,161 @@ class AttemptRegistry:
         with self._lock:
             receipt = self._receipts.get(attempt_id)
             return receipt.model_copy(deep=True) if receipt is not None else None
+
+    # ==================================
+    # Historical execution indexes
+    # ==================================
+
+    def hydrate_historical(
+        self,
+        attempts: Iterable[ExecutionAttempt],
+        receipts: Iterable[ResultReceipt],
+    ) -> None:
+        """Restore history without making it current execution state.
+
+        This is reconstruction of already committed records, not a lifecycle
+        mutation. No persistence callback is invoked and the records never enter
+        the current attempt, active, offer or receipt indexes used by Worker
+        operations.
+        """
+        historical: dict[UUID, ExecutionAttempt] = {}
+        for attempt in attempts:
+            if not isinstance(attempt, ExecutionAttempt):
+                raise ValueError("hydrate_historical requires ExecutionAttempt entries")
+            if attempt.attempt_id in historical:
+                raise ValueError("Duplicate historical execution attempt")
+            if attempt.status in _ACTIVE_STATUSES:
+                raise ValueError("Historical attempts must be terminal")
+            historical[attempt.attempt_id] = attempt.model_copy(deep=True)
+
+        historical_receipts: dict[UUID, ResultReceipt] = {}
+        for receipt in receipts:
+            if not isinstance(receipt, ResultReceipt):
+                raise ValueError("hydrate_historical requires ResultReceipt entries")
+            if receipt.attempt_id in historical_receipts:
+                raise ValueError("Duplicate historical execution receipt")
+            attempt = historical.get(receipt.attempt_id)
+            if attempt is None:
+                raise ValueError("Historical receipt references an unknown attempt")
+            if (
+                receipt.task_id != attempt.task_id
+                or receipt.worker_id != attempt.worker_id
+                or receipt.controller_epoch != attempt.controller_epoch
+                or receipt.status.value != attempt.status.value
+                or receipt.result_digest != attempt.result_digest
+                or receipt.accepted_at != attempt.finished_at
+            ):
+                raise ValueError("Historical receipt does not match its attempt")
+            if receipt.status.value not in {
+                AttemptStatus.COMPLETED.value, AttemptStatus.FAILED.value,
+            }:
+                raise ValueError("Historical receipt has an invalid terminal status")
+            historical_receipts[receipt.attempt_id] = receipt.model_copy(deep=True)
+
+        latest: dict[str, UUID] = {}
+        for attempt in historical.values():
+            current_id = latest.get(attempt.task_id)
+            if current_id is None:
+                latest[attempt.task_id] = attempt.attempt_id
+                continue
+            current = historical[current_id]
+            if (attempt.created_at, str(attempt.attempt_id)) > (
+                current.created_at, str(current_id)
+            ):
+                latest[attempt.task_id] = attempt.attempt_id
+
+        with self._lock:
+            current_ids = set(self._attempts)
+            if current_ids.intersection(historical):
+                raise ValueError("Historical and current attempt indexes overlap")
+            self._historical_attempts = historical
+            self._historical_receipts = historical_receipts
+            self._historical_latest_by_task = latest
+
+    def get_historical_attempt(
+        self, attempt_id: UUID,
+    ) -> ExecutionAttempt | None:
+        with self._lock:
+            attempt = self._historical_attempts.get(attempt_id)
+            return attempt.model_copy(deep=True) if attempt is not None else None
+
+    def get_historical_for_task(
+        self, task_id: str,
+    ) -> ExecutionAttempt | None:
+        with self._lock:
+            attempt_id = self._historical_latest_by_task.get(task_id)
+            attempt = (
+                self._historical_attempts.get(attempt_id)
+                if attempt_id is not None else None
+            )
+            return attempt.model_copy(deep=True) if attempt is not None else None
+
+    def get_historical_receipt(
+        self, attempt_id: UUID,
+    ) -> ResultReceipt | None:
+        with self._lock:
+            receipt = self._historical_receipts.get(attempt_id)
+            return receipt.model_copy(deep=True) if receipt is not None else None
+
+    def list_historical_attempts_for_task(
+        self, task_id: str,
+    ) -> list[ExecutionAttempt]:
+        with self._lock:
+            attempts = [
+                attempt.model_copy(deep=True)
+                for attempt in self._historical_attempts.values()
+                if attempt.task_id == task_id
+            ]
+        return sorted(
+            attempts, key=lambda attempt: (attempt.created_at, str(attempt.attempt_id))
+        )
+
+    def list_historical_attempts(self) -> list[ExecutionAttempt]:
+        with self._lock:
+            attempts = list(self._historical_attempts.values())
+        return sorted(
+            (
+                attempt.model_copy(deep=True)
+                for attempt in attempts
+            ),
+            key=lambda attempt: (attempt.created_at, str(attempt.attempt_id)),
+        )
+
+    def list_historical_receipts(self) -> list[ResultReceipt]:
+        with self._lock:
+            receipts = list(self._historical_receipts.values())
+        return sorted(
+            (
+                receipt.model_copy(deep=True)
+                for receipt in receipts
+            ),
+            key=lambda receipt: (receipt.accepted_at, str(receipt.attempt_id)),
+        )
+
+    def active_attempt_count(self) -> int:
+        with self._lock:
+            return len(self._active_attempt_ids)
+
+    def has_active_attempt_for_worker(self, worker_id: str) -> bool:
+        with self._lock:
+            return any(
+                self._attempts[attempt_id].worker_id == worker_id
+                for attempt_id in self._active_attempt_ids
+            )
+
+    @property
+    def requires_reconciliation(self) -> bool:
+        """Whether a publication/integrity fault disabled this registry."""
+        with self._lock:
+            return self._publication_failed
+
+    def historical_attempt_count(self) -> int:
+        with self._lock:
+            return len(self._historical_attempts)
+
+    def historical_receipt_count(self) -> int:
+        with self._lock:
+            return len(self._historical_receipts)
 
     def list_offers_for_worker(self, worker_id: str) -> list[ExecutionAttempt]:
         """Return detached OFFERED candidates in publication order for one worker."""
