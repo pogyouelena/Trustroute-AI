@@ -1,3 +1,4 @@
+"""Deterministic Scheduler candidate filtering via the unified Policy Engine."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -7,17 +8,15 @@ from backend.models.node import ComputeNode
 from backend.models.runtime_state import RuntimeStatus
 from backend.models.task import TaskRequest
 
-from backend.scheduler.trust_filter import (
-    evaluate_trust_eligibility,
-)
-from backend.scheduler.runtime_filter import (
-    evaluate_runtime_eligibility,
+from backend.security.policy_engine import (
+    PolicyContext,
+    PolicyEngine,
 )
 
 
 @dataclass(frozen=True)
 class SchedulerCandidate:
-    """A node that passed both trust and runtime checks."""
+    """A node that passed the unified policy (trust, data, runtime, capability)."""
 
     node: ComputeNode
     trust_version: int
@@ -66,16 +65,73 @@ class SchedulerResult:
 
 
 class SchedulerEngine:
-    """
-    Combine trust and runtime eligibility checks.
+    """Filter compute nodes through the unified Policy Engine.
 
-    This engine:
-    1. Checks trust eligibility first.
-    2. Checks runtime eligibility only for trusted nodes.
-    3. Preserves trust versions.
-    4. Records rejection reasons.
-    5. Does not execute tasks or modify the registry.
+    One evaluation timestamp is used for the whole scheduling pass. The
+    engine preserves the existing ``NodeSchedulingDecision`` fields and
+    reason-code semantics so the scheduler and its consumers remain
+    compatible.
     """
+
+    def __init__(self, policy_engine: PolicyEngine | None = None):
+        self._policy_engine = (
+            policy_engine
+            if policy_engine is not None
+            else PolicyEngine()
+        )
+
+    def _decision(
+        self,
+        node: ComputeNode,
+        evaluation,
+    ) -> NodeSchedulingDecision:
+        """Map a PolicyEvaluation to the existing decision shape."""
+
+        if evaluation.allowed:
+            runtime_check = evaluation.check("runtime")
+            runtime_reason = (
+                runtime_check.reason_code
+                if runtime_check is not None
+                else "eligible"
+            )
+            return NodeSchedulingDecision(
+                node_id=node.identity.node_id,
+                eligible=True,
+                reason_code=runtime_reason,
+                trust_version=node.trust.version,
+                runtime_status=node.runtime.status,
+                trust_reason_code="eligible",
+                runtime_reason_code=runtime_reason,
+            )
+
+        trust_check = evaluation.check("trust")
+        data_check = evaluation.check("data")
+        context_check = evaluation.check("context")
+
+        if (
+            (trust_check is not None and not trust_check.allowed)
+            or (data_check is not None and not data_check.allowed)
+            or (context_check is not None and not context_check.allowed)
+        ):
+            return NodeSchedulingDecision(
+                node_id=node.identity.node_id,
+                eligible=False,
+                reason_code=evaluation.reason_code,
+                trust_version=node.trust.version,
+                runtime_status=node.runtime.status,
+                trust_reason_code=evaluation.reason_code,
+                runtime_reason_code=None,
+            )
+
+        return NodeSchedulingDecision(
+            node_id=node.identity.node_id,
+            eligible=False,
+            reason_code=evaluation.reason_code,
+            trust_version=node.trust.version,
+            runtime_status=node.runtime.status,
+            trust_reason_code="eligible",
+            runtime_reason_code=evaluation.reason_code,
+        )
 
     def evaluate(
         self,
@@ -85,7 +141,7 @@ class SchedulerEngine:
         now: datetime | None = None,
     ) -> SchedulerResult:
 
-        # Use one consistent time for all trust decisions.
+        # Use one consistent time for all policy decisions.
         current_time = (
             now if now is not None
             else datetime.now(timezone.utc)
@@ -115,56 +171,19 @@ class SchedulerEngine:
 
             seen_node_ids.add(node_id)
 
-            # Stage 1: Trust eligibility.
-            trust_decision = evaluate_trust_eligibility(
-                node,
-                task,
-                now=current_time,
+            context = PolicyContext.from_task_and_node(
+                task, node, evaluated_at=current_time,
             )
+            evaluation = self._policy_engine.evaluate(context)
+            decision = self._decision(node, evaluation)
+            decisions.append(decision)
 
-            if not trust_decision.eligible:
-
-                decisions.append(
-                    NodeSchedulingDecision(
-                        node_id=node_id,
-                        eligible=False,
-                        reason_code=trust_decision.reason_code,
-                        trust_version=trust_decision.trust_version,
-                        runtime_status=node.runtime.status,
-                        trust_reason_code=trust_decision.reason_code,
-                        runtime_reason_code=None,
-                    )
-                )
-
-                # Do not evaluate runtime for an unauthorized node.
-                continue
-
-            # Stage 2: Runtime eligibility.
-            runtime_decision = evaluate_runtime_eligibility(
-                node,
-                task,
-            )
-
-            decisions.append(
-                NodeSchedulingDecision(
-                    node_id=node_id,
-                    eligible=runtime_decision.eligible,
-                    reason_code=runtime_decision.reason_code,
-                    trust_version=trust_decision.trust_version,
-                    runtime_status=runtime_decision.runtime_status,
-                    trust_reason_code=trust_decision.reason_code,
-                    runtime_reason_code=runtime_decision.reason_code,
-                )
-            )
-
-            # Only nodes passing both checks become candidates.
-            if runtime_decision.eligible:
-
+            if decision.eligible:
                 candidates.append(
                     SchedulerCandidate(
                         node=node.model_copy(deep=True),
-                        trust_version=trust_decision.trust_version,
-                        runtime_status=runtime_decision.runtime_status,
+                        trust_version=node.trust.version,
+                        runtime_status=node.runtime.status,
                     )
                 )
 

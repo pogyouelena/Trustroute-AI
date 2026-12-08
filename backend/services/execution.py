@@ -24,9 +24,8 @@ from backend.models.task_record import TaskRecord
 from backend.nodes.registry import NodeNotFound, NodeRegistry
 from backend.scheduler.engine import SchedulerEngine
 from backend.scheduler.router import SchedulerRouter
-from backend.scheduler.runtime_filter import evaluate_runtime_eligibility
 from backend.scheduler.scorer import SchedulerScorer
-from backend.scheduler.trust_filter import evaluate_trust_eligibility
+from backend.security.policy_engine import PolicyContext, PolicyEngine
 from backend.services.attempt_registry import (
     AttemptExpired,
     AttemptRegistry,
@@ -77,6 +76,7 @@ class ExecutionDispatcher:
         clock: Callable[[], datetime],
         *,
         attempt_ttl: timedelta = timedelta(minutes=5),
+        policy_engine: PolicyEngine | None = None,
     ):
         if attempt_ttl <= timedelta(0):
             raise ValueError("attempt_ttl must be positive")
@@ -88,6 +88,11 @@ class ExecutionDispatcher:
         self._attempts = attempt_registry
         self._clock = clock
         self._attempt_ttl = attempt_ttl
+        self._policy = (
+            policy_engine
+            if policy_engine is not None
+            else PolicyEngine()
+        )
 
     def schedule_next(self) -> TaskRecord | None:
         """Claim one task and publish a scheduled attempt or a rejection."""
@@ -198,11 +203,15 @@ class ExecutionDispatcher:
                 now = self._now()
                 if task is None or now >= attempt.expires_at:
                     continue
-                trust = evaluate_trust_eligibility(node, task.request, now=now)
-                if not trust.eligible or trust.trust_version != attempt.selected_trust_version:
+                context = PolicyContext.from_task_and_node(
+                    task.request, node, evaluated_at=now,
+                )
+                evaluation = self._policy.evaluate(context)
+                if not evaluation.allowed:
                     continue
-                if evaluate_runtime_eligibility(node, task.request).eligible:
-                    return ExecutionOffer.from_attempt(attempt)
+                if node.trust.version != attempt.selected_trust_version:
+                    continue
+                return ExecutionOffer.from_attempt(attempt)
         return None
 
     def _scheduled_task_for_attempt(self, attempt: ExecutionAttempt) -> TaskRecord | None:
@@ -274,16 +283,34 @@ class ExecutionDispatcher:
         self, task: TaskRecord, attempt: ExecutionAttempt, node: ComputeNode, *,
         wire: bool, wire_error: ExecutionWireError | None,
     ) -> None:
-        runtime = evaluate_runtime_eligibility(node, task.request)
         now = self._now()
         self._require_unexpired(attempt, task, now, publish_only=wire)
-        trust = evaluate_trust_eligibility(node, task.request, now=now)
-        if not trust.eligible:
-            raise ExecutionDenied(trust.reason_code)
-        if trust.trust_version != attempt.selected_trust_version:
+
+        context = PolicyContext.from_task_and_node(
+            task.request, node, evaluated_at=now,
+        )
+        evaluation = self._policy.evaluate(context)
+
+        if not evaluation.allowed:
+            trust_check = evaluation.check("trust")
+            data_check = evaluation.check("data")
+            if (
+                (trust_check is not None and not trust_check.allowed)
+                or (data_check is not None and not data_check.allowed)
+            ):
+                # Trust/data authorization failures retain precedence over a
+                # trust-version change, matching the existing lifecycle order.
+                raise ExecutionDenied(evaluation.reason_code)
+            if evaluation.reason_code == "policy_context_invalid":
+                raise ExecutionDenied(evaluation.reason_code)
+
+        # A changed Trust version still invalidates a previously offered grant.
+        if node.trust.version != attempt.selected_trust_version:
             raise ExecutionDenied("trust_version_changed")
-        if not runtime.eligible:
-            raise ExecutionDenied(runtime.reason_code)
+
+        if not evaluation.allowed:
+            raise ExecutionDenied(evaluation.reason_code)
+
         if wire_error is not None:
             raise wire_error
 

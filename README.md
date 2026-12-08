@@ -838,3 +838,81 @@ decision = can_access_data(trust, DataClassification.RESTRICTED)  # allowed=Fals
 - Trust and Runtime remain independent: a runtime heartbeat change does not modify `allowed_data_classes`, and `can_access_data` reads only Trust state.
 
 Focused coverage lives in `tests/test_data_classification.py` and the data-classification cases in `tests/test_task_api.py`.
+
+## Unified Policy Engine (Stage 4.4)
+
+`backend/security/policy_engine.py` provides one deterministic, side-effect-free evaluation of whether a Worker may receive a task. It composes the existing Trust, data-authorization, Runtime, and capability rules instead of introducing a second permission or scheduling system.
+
+### Architecture
+
+```text
+TaskRequest metadata + ComputeNode snapshots
+        │
+        ▼
+PolicyContext (immutable, detached copies; no payload/secrets)
+        │
+        ▼
+PolicyEngine.evaluate(context) -> PolicyEvaluation
+        │  ALLOW / DENY + reason_code + policy_version + evaluated_at + checks
+        ├── SchedulerEngine: candidate filtering (denied nodes are not scored/routed)
+        └── ExecutionDispatcher: offer publication + Start grant authorization
+```
+
+- `PolicyContext.from_task_and_node(task, node, evaluated_at=...)` snapshots task type, required capabilities, effective data class, GPU/latency requirements, Worker identity/capabilities, NodeTrust, NodeRuntime, and one timezone-aware evaluation timestamp.
+- The context intentionally excludes raw task payloads, secrets, API keys, HMAC material, and credentials.
+- `PolicyEngine` is stateless and never mutates Trust, Runtime, task, attempt, or registry state.
+
+### Decision structure
+
+`PolicyEvaluation` is immutable and machine-readable:
+
+| Field | Meaning |
+|---|---|
+| `allowed` | `True` only when every evaluated dimension allows the assignment |
+| `reason_code` | Stable result code: `policy_allowed` or the first denial code |
+| `policy_version` | `"4.4"` for this engine revision |
+| `evaluated_at` | The single timezone-aware timestamp used for all checks |
+| `checks` | Ordered `PolicyCheckResult(check, allowed, reason_code)` tuples |
+
+Evaluation order is fixed: **context → data-class validity → trust → data authorization → runtime → capability**. The first denial stops evaluation and becomes the overall reason. ALLOW only occurs when all dimensions pass; there is no fallback ALLOW.
+
+Individual checks and common reason codes:
+
+| Check | ALLOW code | Example DENY codes (existing codes reused) |
+|---|---|---|
+| context | `context_valid` | `policy_context_invalid` |
+| trust | `eligible` | `trust_status_not_trusted`, `trust_expired`, `trust_expiration_missing`, `trust_expiration_invalid`, `trust_state_invalid` |
+| data | `data_class_authorized` | `unknown_data_class`, `data_class_not_authorized`, `authorization_invalid` |
+| runtime | `eligible` / `eligible_busy` | `runtime_status_offline`, `runtime_status_degraded`, `gpu_metrics_unavailable`, `insufficient_gpu_memory`, `latency_requirement_not_met`, ... |
+| capability | `capability_satisfied` | `required_capability_missing`, `invalid_required_capability` |
+
+Stage 4.4 uses the existing Runtime/Trust/data reason codes rather than inventing parallel ones: the conceptual `capability_missing` / `runtime_not_eligible` outcomes are reported as `required_capability_missing` / the concrete `runtime_status_*` code respectively. Invalid capability declarations are also denied (`invalid_required_capability`), never inferred from Node ID or NodeType.
+
+### ALLOW / DENY semantics
+
+- **ALLOW** (`policy_allowed`): context valid, Trust `trusted` with valid future expiry, task data class explicitly authorized, Runtime `online`/`busy` with any GPU/latency requirements satisfied, and the Worker's verified identity capabilities contain every required capability.
+- **DENY**: any missing/invalid input or failed dimension. Revoked/pending/untrusted/expired Trust, unauthorized data classes, offline/degraded Runtime, unknown data classes, missing capabilities, malformed context, and malformed snapshots all fail closed.
+- Trust and Runtime remain independent; Runtime availability never grants data authorization, and a Trust change never rewrites Runtime state.
+
+### Scheduler integration
+
+`SchedulerEngine` builds one `PolicyContext` per node and calls the engine; only ALLOW candidates are scored and routed. Existing `NodeSchedulingDecision` fields and reason codes are preserved (`trust_reason_code="eligible"` plus the concrete Runtime/capability code when that dimension denies; Trust/data denials remain in the trust reason). One timestamp is used for the whole scheduling pass. The engine still rejects duplicate Node IDs and still requires a timezone-aware `now`.
+
+### Dispatcher integration
+
+`ExecutionDispatcher` re-evaluates the unified policy at both existing authorization boundaries:
+
+1. **Offer publication** (`get_offer_for_worker`): a Worker whose current Trust/data/Runtime/capability state no longer allows the task receives no offer. Trust version must still match the selected attempt.
+2. **Start grant** (`_authorize_start`): a fresh evaluation runs under the Worker's authorization lock before the `RUNNING` transition. A Worker that no longer satisfies policy gets no new execution grant (including changed data authorization, revoked/expired Trust, offline Runtime, or changed capabilities). The existing trust-version check remains (`trust_version_changed`).
+
+Already-authorized computations are not interrupted by later policy changes: the policy is evaluated only for new offers/grants, while the existing attempt ownership, epoch, cancellation, deadline, result and receipt rules are unchanged.
+
+### Security boundaries and limitations
+
+- The engine is fail-closed, deterministic, side-effect free, and contains no DSL or LLM-based decisions.
+- Contexts contain no payloads or secrets; evaluations are safe to log in a future audit stage, but this stage adds no persistence or audit subsystem.
+- Data authorization keeps the Stage 4.3 exact-set semantics (no implicit hierarchy).
+- Policy decisions are currently per-evaluation and in-memory; no policy history, admin UI, distributed synchronization, or resource optimization (Stage 4.5) is implemented.
+- No new HTTP endpoints, dependencies, database, authentication mechanisms, or Worker HTTP protocol changes were introduced.
+
+Focused coverage lives in `tests/test_policy_engine.py`; existing scheduler/dispatcher tests remain the regression contract for reason codes, attempt lifecycle, and result handling.
