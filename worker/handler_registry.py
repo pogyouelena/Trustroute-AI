@@ -222,17 +222,21 @@ class ReadyHandlerSnapshot:
 class _ValidatedHandlerExecutor:
     """Executor protocol wrapper: validate authorized input before computing."""
 
-    def __init__(self, snapshot: ReadyHandlerSnapshot):
+    def __init__(
+        self,
+        handlers: Mapping[TaskType, Handler],
+        validators: Mapping[TaskType, Callable[[ExecutionRequest], None]],
+    ):
 
-        self._snapshot = snapshot
-        self._executor = HandlerExecutor(snapshot.handlers)
+        self._validators = validators
+        self._executor = HandlerExecutor(handlers)
 
     def execute(self, grant: ExecutionRequest) -> ExecutionOutcome:
 
         if not isinstance(grant, ExecutionRequest):
             raise TypeError("Handler execution requires an ExecutionRequest")
 
-        validator = self._snapshot.validators.get(
+        validator = self._validators.get(
             grant.request.task_type
         )
 
@@ -395,7 +399,13 @@ class HandlerRegistry:
             configured_count=len(validated)
         )
         self._health_checks = tuple(health_checks)
-        self._executor = _ValidatedHandlerExecutor(self._snapshot)
+        self._health_checks_by_task_type = MappingProxyType({
+            task_type: health_check
+            for task_type, health_check in health_checks
+        })
+        self._executor = _ValidatedHandlerExecutor(
+            self._snapshot.handlers, self._snapshot.validators,
+        )
         self._registrations = validated
         self._registration_lock = Lock()
 
@@ -465,3 +475,88 @@ class HandlerRegistry:
                 return False
 
         return True
+
+    def ready_for_task_types(
+        self, task_types: Iterable[TaskType],
+    ) -> bool:
+        """Health gate restricted to the supplied startup-ready task types.
+
+        Only handlers participating in a verified capability declaration should
+        be passed here, so an unverified handler cannot pause admission. An
+        empty declaration is never ready for new task acquisition.
+        """
+
+        if (
+            isinstance(task_types, (str, bytes, Mapping))
+            or not isinstance(task_types, Iterable)
+        ):
+            raise HandlerConfigurationError(
+                "Handler health gate requires an iterable of TaskType values"
+            )
+
+        allowed = []
+
+        for task_type in task_types:
+            _require_task_type(task_type)
+            allowed.append(task_type)
+
+        if not allowed:
+            return False
+
+        for task_type in allowed:
+
+            if task_type not in self._snapshot.handlers:
+                return False
+
+            health_check = self._health_checks_by_task_type.get(task_type)
+
+            if health_check is None:
+                continue
+
+            try:
+                result = health_check()
+            except Exception:
+                return False
+
+            if result is not True:
+                return False
+
+        return True
+
+    def executor_for_task_types(
+        self, task_types: Iterable[TaskType],
+    ) -> Executor:
+        """Return an executor restricted to the supplied startup-ready types.
+
+        The allowlist comes from the fixed startup snapshot, so handlers added
+        to the catalog later are never dispatchable by this executor.
+        """
+
+        if (
+            isinstance(task_types, (str, bytes, Mapping))
+            or not isinstance(task_types, Iterable)
+        ):
+            raise HandlerConfigurationError(
+                "Handler executor selection requires an iterable of TaskType values"
+            )
+
+        allowed = set()
+
+        for task_type in task_types:
+            _require_task_type(task_type)
+            allowed.add(task_type)
+
+        allowed_handlers = {
+            task_type: handler
+            for task_type, handler in self._snapshot.handlers.items()
+            if task_type in allowed
+        }
+        allowed_validators = {
+            task_type: validator
+            for task_type, validator in self._snapshot.validators.items()
+            if task_type in allowed
+        }
+
+        return _ValidatedHandlerExecutor(
+            allowed_handlers, allowed_validators,
+        )

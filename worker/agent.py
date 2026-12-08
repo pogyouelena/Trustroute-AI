@@ -32,15 +32,22 @@ from worker.config import (
     load_worker_config
 )
 
+from worker.capability_validation import (
+    CapabilityPolicy,
+    CapabilityValidator,
+    verified_task_types
+)
 from worker.errors import (
     HTTPStatusError,
     IdentityMismatch,
+    RegistrationDeferred,
     WorkerError,
     WorkerProtocolError
 )
 
 from worker.execution_client import WorkerExecutionClient
 from worker.execution_loop import WorkerExecutionConfig, WorkerExecutionLoop
+from worker.executor import HandlerExecutor
 from worker.handler_registry import HandlerRegistry
 from worker.transport import HttpTransport
 
@@ -63,11 +70,11 @@ class WorkerAgent:
         *,
         executor=None,
         handler_registry=None,
+        capability_policy=None,
         execution_transport=None,
         execution_config=None
     ):
 
-        self.identity = identity
         self._secret = secret
 
         self.post = post
@@ -81,41 +88,75 @@ class WorkerAgent:
 
         self.execution_loop = None
         self._handler_registry = None
+        self._capability_policy = None
+        self._verified_capabilities = None
+        self._verified_task_types = ()
+        self._registration_attempted = False
         self._heartbeat_stop = Event()
         self._heartbeat_ready = Event()
         self._execution_stop = Event()
         self._heartbeat_error = None
         self._run_lock = Lock()
 
-        if handler_registry is not None:
+        execution_mode = (
+            handler_registry is not None
+            or executor is not None
+        )
 
-            if not isinstance(handler_registry, HandlerRegistry):
-                raise ValueError("Invalid Handler registry")
+        if execution_mode:
 
-            if executor is not None:
+            resolved_registry = self._resolve_execution_registry(
+                handler_registry, executor,
+            )
+
+            if capability_policy is None:
                 raise ValueError(
-                    "A Handler registry cannot be combined "
-                    "with a legacy executor"
+                    "Worker execution requires an explicit CapabilityPolicy"
                 )
+
+            if not isinstance(capability_policy, CapabilityPolicy):
+                raise ValueError("Invalid CapabilityPolicy")
+
+            verified = CapabilityValidator.validate(
+                resolved_registry, capability_policy,
+            )
+            verified_types = verified_task_types(verified)
+
+            self._validate_supplied_executor(
+                executor, resolved_registry, verified_types,
+            )
 
             if execution_transport is None:
                 raise ValueError(
                     "Worker execution requires an execution transport"
                 )
 
-            # Registration capabilities and the execution mapping are derived
-            # from the same read-only ready snapshot. Static NodeType defaults
-            # are replaced here, never merged into execution-mode identity.
-            self.identity = identity.model_copy(update={
-                "capabilities": list(handler_registry.capabilities),
+            # Only verified capabilities may enter the signed identity. The
+            # copy freezes the registration identity for every retry.
+            self.identity = identity.model_copy(deep=True, update={
+                "capabilities": list(verified.capabilities),
             })
-            self._handler_registry = handler_registry
-            executor = handler_registry.executor
+            self._handler_registry = resolved_registry
+            self._capability_policy = capability_policy
+            self._verified_capabilities = verified
+            self._verified_task_types = verified_types
+            executor = resolved_registry.executor_for_task_types(
+                verified_types,
+            )
 
-        elif executor is None:
+        else:
+
+            if capability_policy is not None:
+                raise ValueError(
+                    "A CapabilityPolicy requires Worker execution mode"
+                )
 
             if execution_transport is not None or execution_config is not None:
                 raise ValueError("Worker execution requires an explicit executor")
+
+            # Registration and heartbeat mode keeps the configured identity,
+            # frozen against later caller mutations.
+            self.identity = identity.model_copy(deep=True)
 
         if executor is not None:
 
@@ -130,6 +171,65 @@ class WorkerAgent:
                 ready=self._execution_ready,
                 stop_signal=self._execution_stop,
             )
+
+    @staticmethod
+    def _resolve_execution_registry(handler_registry, executor):
+        """Require a real Registry and, for executor=, a Registry-bound executor."""
+
+        if executor is not None:
+
+            if not isinstance(executor, HandlerExecutor):
+                raise ValueError(
+                    "Execution mode requires a HandlerExecutor bound to a "
+                    "HandlerRegistry; bare execute() objects are not supported"
+                )
+
+            bound_registry = executor.registry
+
+            if not isinstance(bound_registry, HandlerRegistry):
+                raise ValueError(
+                    "Execution mode requires a HandlerExecutor bound to a "
+                    "HandlerRegistry"
+                )
+
+            if (
+                handler_registry is not None
+                and handler_registry is not bound_registry
+            ):
+                raise ValueError(
+                    "Executor and HandlerRegistry must be bound to the same registry"
+                )
+
+            return bound_registry
+
+        if not isinstance(handler_registry, HandlerRegistry):
+            raise ValueError("Invalid Handler registry")
+
+        return handler_registry
+
+    @staticmethod
+    def _validate_supplied_executor(executor, registry, verified_task_types):
+        """Reject legacy executors that package handlers outside the verified set."""
+
+        if executor is None:
+            return
+
+        verified = frozenset(verified_task_types)
+        snapshot_handlers = registry.snapshot.handlers
+
+        for task_type, handler in executor.handlers.items():
+
+            expected = snapshot_handlers.get(task_type)
+
+            if (
+                task_type not in verified
+                or expected is None
+                or expected is not handler
+            ):
+                raise ValueError(
+                    "Executor uses a handler that is not verified "
+                    "by the CapabilityPolicy"
+                )
 
     # ==================================
     # 1. Checked HTTP Request
@@ -194,7 +294,7 @@ class WorkerAgent:
             result = register_node(
                 self.identity,
                 self._secret,
-                post=self.checked_post
+                post=self._registration_post
             )
 
             self.check_identity(result)
@@ -362,20 +462,56 @@ class WorkerAgent:
         if execution_errors:
             raise execution_errors[0]
 
+    def _registration_health_ready(self):
+        """Check only handlers participating in the verified declaration."""
+
+        if (
+            self._handler_registry is None
+            or not self._verified_task_types
+        ):
+            return True
+
+        return self._handler_registry.ready_for_task_types(
+            self._verified_task_types,
+        )
+
+    def _registration_post(self, path, payload):
+        """Gate the first signed registration POST on declared-handler health.
+
+        The Challenge exchange already completed when this runs. If a declared
+        handler is unhealthy, no registration POST is sent and the heartbeat
+        retry loop waits for recovery. Once a POST may have reached the
+        Controller, the frozen identity is reused without further health gating
+        so a lost response cannot be repaired by changing capabilities.
+        """
+
+        if path == "/api/v1/nodes" and not self._registration_attempted:
+
+            if not self._registration_health_ready():
+                raise RegistrationDeferred()
+
+            self._registration_attempted = True
+
+        return self.checked_post(path, payload)
+
     def _execution_ready(self):
         """Return whether new Poll and Start operations are permitted.
 
-        The heartbeat must be current and every handler declared at
-        registration must still be healthy. Pending results and already
+        The heartbeat must be current and every handler in the verified
+        capability declaration must be healthy. Pending results and already
         authorized computations are not gated here, so they can drain through
         the existing lifecycle. The Controller is not notified by this gate.
         """
 
-        if (
-            self._handler_registry is not None
-            and not self._handler_registry.ready()
-        ):
-            return False
+        if self._handler_registry is not None:
+
+            if not self._verified_task_types:
+                return False
+
+            if not self._handler_registry.ready_for_task_types(
+                self._verified_task_types,
+            ):
+                return False
 
         return self._heartbeat_ready.is_set()
 

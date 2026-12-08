@@ -31,6 +31,16 @@ class IdentityMismatch(WorkerError):
     """The registered Controller identity differs from the local configuration."""
 
 
+class RegistrationDeferred(WorkerError):
+    """The first signed registration was deferred because a declared handler is unhealthy."""
+
+    def __init__(self):
+
+        super().__init__(
+            "Registration deferred: a declared handler is not healthy"
+        )
+
+
 # ======================================
 # Transport Failures
 # ======================================

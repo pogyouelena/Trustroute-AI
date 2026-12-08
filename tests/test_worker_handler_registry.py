@@ -31,7 +31,12 @@ from backend.models.task import TaskRequest, TaskStatus, TaskType
 from backend.security.identity import generate_node_secret
 
 from worker.agent import WorkerAgent
-from worker.errors import StartNotSent, WorkerServiceUnavailable
+from worker.capability_validation import CapabilityPolicy, CapabilityValidator
+from worker.errors import (
+    RegistrationDeferred,
+    StartNotSent,
+    WorkerServiceUnavailable,
+)
 from worker.execution_client import (
     CHALLENGE_PATH,
     POLL_PATH,
@@ -64,6 +69,7 @@ from worker.handler_registry import (
     HandlerStatus,
     ReadyHandlerSnapshot
 )
+from worker.transport import HttpResponse
 from tests.test_worker_execution_client import FakeTransport, poll_response
 
 
@@ -115,6 +121,10 @@ def handler_spec(
 
 def make_registry(*specs):
     return HandlerRegistry(specs)
+
+
+CLASSIFICATION_POLICY = CapabilityPolicy({CLASSIFICATION: ("classification",)})
+EMBEDDING_POLICY = CapabilityPolicy({EMBEDDING: ("embedding", "gpu_compute")})
 
 
 # ======================================
@@ -295,11 +305,12 @@ def http_post(http, *, captured_paths=None, captured_registrations=None):
     return post
 
 
-def make_agent(identity, secret, post, *, registry=None, **options):
+def make_agent(identity, secret, post, *, registry=None, policy=None, **options):
     if registry is not None:
         return WorkerAgent(
             identity, secret, post, agent_metrics,
             handler_registry=registry,
+            capability_policy=policy,
             execution_transport=_NoTransport(),
             **options,
         )
@@ -735,7 +746,11 @@ def test_controller_receives_only_ready_capabilities_from_signed_registration():
             captured_paths=paths,
             captured_registrations=registrations,
         )
-        agent = make_agent(identity, secret, post, registry=registry)
+        agent = make_agent(
+            identity, secret, post,
+            registry=registry,
+            policy=CLASSIFICATION_POLICY,
+        )
 
         assert agent.identity.capabilities == ["classification"]
         assert "cpu_compute" not in agent.identity.capabilities
@@ -796,6 +811,7 @@ def test_all_unready_handlers_register_without_compute_capabilities():
         agent = WorkerAgent(
             identity, secret, post, agent_metrics,
             handler_registry=registry,
+            capability_policy=CapabilityPolicy({}),
             execution_transport=NoPollTransport(),
         )
 
@@ -809,6 +825,7 @@ def test_all_unready_handlers_register_without_compute_capabilities():
         )
         assert controller_node.identity.capabilities == []
         assert agent.identity.capabilities == []
+        assert agent._verified_task_types == ()
 
         state = agent.execution_loop.run_once()
 
@@ -817,18 +834,203 @@ def test_all_unready_handlers_register_without_compute_capabilities():
         assert agent.execution_loop.state is WorkerExecutionState.BACKOFF
 
 
-def test_worker_agent_rejects_registry_combined_with_legacy_executor():
+def test_worker_agent_requires_an_explicit_capability_policy():
     identity = make_identity()
     registry = make_registry(handler_spec())
 
-    with pytest.raises(ValueError, match="legacy executor"):
+    with pytest.raises(ValueError, match="CapabilityPolicy"):
+        WorkerAgent(
+            identity, generate_node_secret(), lambda path, body: None,
+            agent_metrics,
+            handler_registry=registry,
+            execution_transport=_NoTransport(),
+        )
+
+
+def test_capability_policy_is_rejected_outside_execution_mode():
+    with pytest.raises(ValueError, match="execution mode"):
+        WorkerAgent(
+            make_identity(), generate_node_secret(),
+            lambda path, body: None, agent_metrics,
+            capability_policy=CLASSIFICATION_POLICY,
+        )
+
+
+def test_worker_agent_rejects_legacy_or_unbound_executors():
+    identity = make_identity()
+
+    with pytest.raises(ValueError, match="bare execute"):
+        WorkerAgent(
+            identity, generate_node_secret(), lambda path, body: None,
+            agent_metrics,
+            executor=object(),
+            capability_policy=CLASSIFICATION_POLICY,
+            execution_transport=_NoTransport(),
+        )
+
+    with pytest.raises(ValueError, match="bound to a HandlerRegistry"):
         WorkerAgent(
             identity, generate_node_secret(), lambda path, body: None,
             agent_metrics,
             executor=HandlerExecutor({CLASSIFICATION: success_handler}),
-            handler_registry=registry,
+            capability_policy=CLASSIFICATION_POLICY,
             execution_transport=_NoTransport(),
         )
+
+
+def test_worker_agent_rejects_executor_bound_to_a_different_registry():
+    identity = make_identity()
+    registry = make_registry(handler_spec())
+    other_registry = make_registry(handler_spec())
+
+    with pytest.raises(ValueError, match="same registry"):
+        WorkerAgent(
+            identity, generate_node_secret(), lambda path, body: None,
+            agent_metrics,
+            handler_registry=registry,
+            executor=HandlerExecutor.from_registry(other_registry),
+            capability_policy=CLASSIFICATION_POLICY,
+            execution_transport=_NoTransport(),
+        )
+
+
+def test_worker_agent_rejects_executor_with_unverified_handlers():
+    identity = make_identity()
+    registry = make_registry(handler_spec())
+
+    with pytest.raises(ValueError, match="not verified"):
+        WorkerAgent(
+            identity, generate_node_secret(), lambda path, body: None,
+            agent_metrics,
+            handler_registry=registry,
+            executor=HandlerExecutor(
+                {CLASSIFICATION: recording_handler([])},
+                registry=registry,
+            ),
+            capability_policy=CLASSIFICATION_POLICY,
+            execution_transport=_NoTransport(),
+        )
+
+    with pytest.raises(ValueError, match="not verified"):
+        WorkerAgent(
+            identity, generate_node_secret(), lambda path, body: None,
+            agent_metrics,
+            handler_registry=registry,
+            executor=HandlerExecutor(
+                {
+                    CLASSIFICATION: registry.snapshot.handlers[CLASSIFICATION],
+                    EMBEDDING: recording_handler([]),
+                },
+                registry=registry,
+            ),
+            capability_policy=CLASSIFICATION_POLICY,
+            execution_transport=_NoTransport(),
+        )
+
+
+def test_worker_agent_accepts_a_registry_bound_executor():
+    identity = make_identity()
+    registry = make_registry(handler_spec())
+
+    agent = WorkerAgent(
+        identity, generate_node_secret(), lambda path, body: None,
+        agent_metrics,
+        executor=HandlerExecutor.from_registry(registry),
+        capability_policy=CLASSIFICATION_POLICY,
+        execution_transport=_NoTransport(),
+    )
+
+    assert agent._handler_registry is registry
+    assert agent.identity.capabilities == ["classification"]
+    assert agent._verified_task_types == (CLASSIFICATION,)
+    assert agent.execution_loop is not None
+
+
+def test_worker_identity_and_execution_whitelist_follow_verified_capabilities():
+    identity = make_identity()
+    registry = make_registry(
+        handler_spec(CLASSIFICATION, ("classification",)),
+        handler_spec(EMBEDDING, ("embedding", "gpu_compute")),
+    )
+
+    agent = WorkerAgent(
+        identity, generate_node_secret(), lambda path, body: None,
+        agent_metrics,
+        handler_registry=registry,
+        capability_policy=CLASSIFICATION_POLICY,
+        execution_transport=_NoTransport(),
+    )
+
+    verified = CapabilityValidator.validate(
+        registry, CLASSIFICATION_POLICY,
+    )
+
+    assert verified.capabilities == ("classification",)
+    assert agent.identity.capabilities == list(verified.capabilities)
+    assert agent._verified_task_types == (CLASSIFICATION,)
+
+    # A startup-ready handler rejected by the policy is not executable, even
+    # though its capability label is unique to it.
+    with pytest.raises(UnsupportedTaskType):
+        agent.execution_loop._executor.execute(
+            _make_grant(_make_offer(), task_type=EMBEDDING)
+        )
+    assert agent.execution_loop._executor.execute(
+        _make_grant(_make_offer())
+    ).success is True
+
+
+def test_later_registered_handlers_do_not_enter_the_current_snapshot():
+    registry = make_registry(handler_spec())
+    agent = WorkerAgent(
+        make_identity(), generate_node_secret(),
+        lambda path, body: None, agent_metrics,
+        handler_registry=registry,
+        capability_policy=CLASSIFICATION_POLICY,
+        execution_transport=_NoTransport(),
+    )
+
+    registry.register(handler_spec(EMBEDDING, ("embedding",)))
+
+    assert registry.is_registered(EMBEDDING)
+    assert agent._verified_task_types == (CLASSIFICATION,)
+    assert agent.identity.capabilities == ["classification"]
+    with pytest.raises(UnsupportedTaskType):
+        agent.execution_loop._executor.execute(
+            _make_grant(_make_offer(), task_type=EMBEDDING)
+        )
+
+
+def test_health_gate_only_considers_verified_handlers():
+    classification_health = {"ready": True}
+    embedding_health = {"ready": True}
+    registry = make_registry(
+        handler_spec(
+            CLASSIFICATION, ("classification",),
+            health_check=lambda: classification_health["ready"],
+        ),
+        handler_spec(
+            EMBEDDING, ("embedding",),
+            health_check=lambda: embedding_health["ready"],
+        ),
+    )
+    agent = WorkerAgent(
+        make_identity(), generate_node_secret(),
+        lambda path, body: None, agent_metrics,
+        handler_registry=registry,
+        capability_policy=CLASSIFICATION_POLICY,
+        execution_transport=_NoTransport(),
+    )
+    agent._heartbeat_ready.set()
+
+    embedding_health["ready"] = False
+    assert agent._execution_ready() is True
+
+    classification_health["ready"] = False
+    assert agent._execution_ready() is False
+
+    classification_health["ready"] = True
+    assert agent._execution_ready() is True
 
 
 def test_worker_agent_registry_requires_execution_transport():
@@ -840,6 +1042,7 @@ def test_worker_agent_registry_requires_execution_transport():
             identity, generate_node_secret(), lambda path, body: None,
             agent_metrics,
             handler_registry=registry,
+            capability_policy=CLASSIFICATION_POLICY,
         )
 
 
@@ -884,23 +1087,148 @@ def test_heartbeat_only_mode_keeps_static_configured_capabilities():
         )
 
 
-def test_legacy_executor_injection_keeps_configured_identity_capabilities():
+def test_first_signed_registration_defers_until_declared_handlers_are_healthy():
     identity = make_identity()
-    legacy_executor = HandlerExecutor({CLASSIFICATION: success_handler})
-
-    agent = WorkerAgent(
-        identity,
-        generate_node_secret(),
-        lambda path, body: None,
-        agent_metrics,
-        executor=legacy_executor,
-        execution_transport=_NoTransport(),
+    secret = generate_node_secret()
+    app = create_app(
+        node_secrets={identity.node_id: secret},
+        execution_tick_interval=3600.0,
+    )
+    health = {"ready": True}
+    registrations = []
+    registry = make_registry(
+        handler_spec(
+            CLASSIFICATION, ("classification",),
+            health_check=lambda: health["ready"],
+        )
     )
 
-    assert agent.identity.capabilities == list(DEFAULT_CAPABILITIES)
-    assert agent.execution_loop is not None
-    assert agent._handler_registry is None
-    assert agent.execution_loop._executor is legacy_executor
+    with TestClient(app) as http:
+        post = http_post(http, captured_registrations=registrations)
+        agent = WorkerAgent(
+            identity, secret, post, agent_metrics,
+            handler_registry=registry,
+            capability_policy=CLASSIFICATION_POLICY,
+            execution_transport=_NoTransport(),
+        )
+
+        health["ready"] = False
+
+        with pytest.raises(RegistrationDeferred):
+            agent.step()
+
+        # The Challenge exchange happened, but no signed registration POST did.
+        assert registrations == []
+        assert agent.registered is False
+
+        health["ready"] = True
+
+        node = agent.step()
+
+        assert node.runtime.status.value == "online"
+        assert len(registrations) == 1
+        assert registrations[0]["identity"]["capabilities"] == ["classification"]
+        controller_node = app.state.node_registry.get(
+            identity.node_id, refresh_runtime=False
+        )
+        assert controller_node.identity.capabilities == ["classification"]
+
+
+def test_ambiguous_registration_retry_reuses_the_frozen_identity():
+    identity = make_identity()
+    secret = generate_node_secret()
+    app = create_app(
+        node_secrets={identity.node_id: secret},
+        execution_tick_interval=3600.0,
+    )
+    health = {"ready": True}
+    registrations = []
+    registry = make_registry(
+        handler_spec(
+            CLASSIFICATION, ("classification",),
+            health_check=lambda: health["ready"],
+        )
+    )
+
+    with TestClient(app) as http:
+        def post(path, body):
+            if path == "/api/v1/nodes":
+                registrations.append(deepcopy(body))
+                response = http.post(path, json=body)
+                if len(registrations) == 1:
+                    # The Controller processed the registration, but its
+                    # response never reached the Worker.
+                    raise OSError("registration response lost")
+                return response.status_code, response.json()
+            response = http.post(path, json=body)
+            return response.status_code, response.json()
+
+        agent = WorkerAgent(
+            identity, secret, post, agent_metrics,
+            handler_registry=registry,
+            capability_policy=CLASSIFICATION_POLICY,
+            execution_transport=_NoTransport(),
+        )
+
+        with pytest.raises(OSError):
+            agent.step()
+
+        assert agent.registered is False
+        assert len(registrations) == 1
+
+        # The identity may already exist on the Controller. The frozen copy is
+        # reused and health gating no longer blocks this connectivity retry.
+        health["ready"] = False
+
+        node = agent.step()
+
+        assert node.runtime.status.value == "online"
+        assert agent.registered is True
+        assert len(registrations) == 2
+        assert registrations[0]["identity"] == registrations[1]["identity"]
+        assert registrations[1]["identity"]["capabilities"] == ["classification"]
+
+
+def test_heartbeat_continues_while_declared_handlers_are_unhealthy():
+    identity = make_identity()
+    secret = generate_node_secret()
+    app = create_app(
+        node_secrets={identity.node_id: secret},
+        execution_tick_interval=3600.0,
+    )
+    health = {"ready": True}
+    paths = []
+    registry = make_registry(
+        handler_spec(
+            CLASSIFICATION, ("classification",),
+            health_check=lambda: health["ready"],
+        )
+    )
+
+    with TestClient(app) as http:
+        post = http_post(http, captured_paths=paths)
+        agent = WorkerAgent(
+            identity, secret, post, agent_metrics,
+            handler_registry=registry,
+            capability_policy=CLASSIFICATION_POLICY,
+            execution_transport=_NoTransport(),
+        )
+
+        agent.step()
+        agent._heartbeat_ready.set()
+        registrations = paths.count("/api/v1/nodes")
+
+        health["ready"] = False
+
+        node = agent.step()
+
+        assert node.runtime.status.value == "online"
+        assert paths.count("/api/v1/nodes") == registrations
+        assert agent._heartbeat_ready.is_set()
+        assert agent._execution_ready() is False
+
+        health["ready"] = True
+        assert agent._execution_ready() is True
 
 
 # === APPENDIX: input validation / health loss / compatibility ===
@@ -1191,9 +1519,87 @@ def test_health_loss_after_start_challenge_prevents_the_signed_start_post():
     assert registry.ready() is False
 
 
+def test_registration_retry_loop_waits_for_declared_handler_recovery(monkeypatch):
+    identity = make_identity()
+    secret = generate_node_secret()
+    app = create_app(
+        node_secrets={identity.node_id: secret},
+        execution_tick_interval=3600.0,
+    )
+    health = {"ready": True}
+    registrations = []
+    registry = make_registry(
+        handler_spec(
+            CLASSIFICATION, ("classification",),
+            health_check=lambda: health["ready"],
+        )
+    )
+
+    with TestClient(app) as http:
+        post = http_post(http, captured_registrations=registrations)
+        agent = WorkerAgent(
+            identity, secret, post, agent_metrics,
+            handler_registry=registry,
+            capability_policy=CLASSIFICATION_POLICY,
+            execution_transport=_NoTransport(),
+        )
+        pauses = []
+
+        def pause(_delay):
+            pauses.append(_delay)
+            # Recover the declared handler, then stop after the successful
+            # registration + heartbeat cycle.
+            health["ready"] = True
+            if len(pauses) >= 2:
+                agent._heartbeat_stop.set()
+
+        monkeypatch.setattr(agent, "_heartbeat_pause", pause)
+
+        health["ready"] = False
+
+        agent._run_heartbeat()
+
+        assert agent.registered is True
+        assert agent._heartbeat_ready.is_set()
+        assert len(registrations) == 1
+        assert len(pauses) == 2
+        assert registrations[0]["identity"]["capabilities"] == ["classification"]
+
+
+def test_recovered_health_resumes_polling_through_the_agent_gate():
+    health = {"ready": True}
+    registry = make_registry(
+        handler_spec(
+            CLASSIFICATION, ("classification",),
+            health_check=lambda: health["ready"],
+        )
+    )
+    transport = FakeTransport()
+    transport.on(POLL_PATH, HttpResponse(204, b""))
+    agent = WorkerAgent(
+        make_identity(), generate_node_secret(),
+        lambda path, body: None, agent_metrics,
+        handler_registry=registry,
+        capability_policy=CLASSIFICATION_POLICY,
+        execution_transport=transport,
+    )
+    agent._heartbeat_ready.set()
+
+    health["ready"] = False
+
+    assert agent.execution_loop.run_once() is WorkerExecutionState.BACKOFF
+    assert transport.requests == []
+
+    health["ready"] = True
+
+    assert agent.execution_loop.run_once() is WorkerExecutionState.IDLE
+    assert transport.paths == [CHALLENGE_PATH, POLL_PATH]
+
+
 def test_authorized_execution_and_result_submission_finish_after_health_loss():
     health = {"ready": True}
     handler_calls = []
+    verified_task_types = (CLASSIFICATION,)
 
     def handler(grant):
         handler_calls.append(grant)
@@ -1212,7 +1618,11 @@ def test_authorized_execution_and_result_submission_finish_after_health_loss():
         starts=[_make_grant],
         submissions=[_make_receipt],
     )
-    loop = loop_for(client, registry.executor, ready=registry.ready)
+    loop = loop_for(
+        client,
+        registry.executor_for_task_types(verified_task_types),
+        ready=lambda: registry.ready_for_task_types(verified_task_types),
+    )
 
     loop.run_once()
 
@@ -1222,7 +1632,7 @@ def test_authorized_execution_and_result_submission_finish_after_health_loss():
     assert loop.last_receipt is not None
     assert loop.last_receipt.status is TaskStatus.COMPLETED
     assert loop.pending_result is None
-    assert registry.ready() is False
+    assert registry.ready_for_task_types(verified_task_types) is False
 
 
 def test_pending_result_retransmission_survives_health_loss_without_recompute():
@@ -1378,6 +1788,7 @@ def test_health_loss_does_not_re_register_or_change_signed_capabilities():
         agent = WorkerAgent(
             identity, secret, post, agent_metrics,
             handler_registry=registry,
+            capability_policy=CLASSIFICATION_POLICY,
             execution_transport=NoPollTransport(),
             execution_config=WorkerExecutionConfig(poll_interval=0.05),
         )

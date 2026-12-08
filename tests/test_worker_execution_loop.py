@@ -22,6 +22,7 @@ from backend.models.trust_state import DataClassification, TrustStatus
 from backend.security.execution_body import MAX_EXECUTION_BODY_BYTES
 from backend.security.identity import generate_node_secret
 from worker.agent import WorkerAgent
+from worker.capability_validation import CapabilityPolicy
 from worker.errors import (
     HTTPStatusError,
     IdentityMismatch,
@@ -44,6 +45,7 @@ from worker import execution_loop, executor
 from worker.execution_client import CHALLENGE_PATH, POLL_PATH, RESULT_PATH, START_PATH, PollOffer, WorkerExecutionClient
 from worker.execution_loop import WorkerExecutionConfig, WorkerExecutionLoop, WorkerExecutionState
 from worker.executor import ExecutionError, ExecutionOutcome, HandlerExecutor
+from worker.handler_registry import HandlerRegistry, HandlerSpec
 from worker.transport import HttpResponse
 
 
@@ -841,6 +843,22 @@ def _agent_metrics():
     }
 
 
+def _agent_execution_registry(handler, *, health_check=None):
+    """Build the verified handler configuration required for execution mode."""
+
+    registry = HandlerRegistry((
+        HandlerSpec(
+            TaskType.CLASSIFICATION,
+            ("classification",),
+            handler,
+            health_check=health_check,
+        ),
+    ))
+    policy = CapabilityPolicy({TaskType.CLASSIFICATION: ("classification",)})
+
+    return registry, policy
+
+
 @pytest.mark.parametrize(
     ("success", "task_status", "attempt_status"),
     [(True, TaskStatus.COMPLETED, AttemptStatus.COMPLETED),
@@ -885,20 +903,22 @@ def test_agent_execution_uses_real_http_and_keeps_heartbeat_during_graceful_drai
                 assert len(response.content) <= max_response_bytes
                 return HttpResponse(response.status_code, response.content)
 
-        class Executor:
-            def execute(self, grant):
-                grants.append(grant)
-                executor_started.set()
-                assert finish_execution.wait(_AGENT_WAIT_SECONDS)
-                return ExecutionOutcome(
-                    success=success,
-                    output={"count": len(grant.request.payload["items"])} if success else None,
-                )
+        def handler(grant):
+            grants.append(grant)
+            executor_started.set()
+            assert finish_execution.wait(_AGENT_WAIT_SECONDS)
+            return ExecutionOutcome(
+                success=success,
+                output={"count": len(grant.request.payload["items"])} if success else None,
+            )
+
+        registry, capability_policy = _agent_execution_registry(handler)
 
         agent = WorkerAgent(
             identity, secret, heartbeat_post, _agent_metrics,
             interval=0.1,
-            executor=Executor(),
+            handler_registry=registry,
+            capability_policy=capability_policy,
             execution_transport=Transport(),
             execution_config=WorkerExecutionConfig(poll_interval=0.05),
         )
@@ -987,13 +1007,16 @@ def test_agent_execution_never_polls_if_registration_or_heartbeat_identity_fails
                 execution_calls.append(path)
                 raise AssertionError("Unsafe execution request")
 
-        class Executor:
-            def execute(self, grant):
-                raise AssertionError("Unsafe execution")
+        def handler(grant):
+            raise AssertionError("Unsafe execution")
+
+        registry, capability_policy = _agent_execution_registry(handler)
 
         agent = WorkerAgent(
             identity, secret, post, _agent_metrics,
-            executor=Executor(), execution_transport=Transport(),
+            handler_registry=registry,
+            capability_policy=capability_policy,
+            execution_transport=Transport(),
         )
         authorization_losses = []
         request_stop = agent.execution_loop.request_stop
@@ -1045,13 +1068,16 @@ def test_agent_bounds_managed_heartbeat_auth_reconnect(monkeypatch, reject_count
                 response = http.post(path, content=body, headers={"Content-Type": "application/json"})
                 return HttpResponse(response.status_code, response.content)
 
-        class Executor:
-            def execute(self, grant):
-                raise AssertionError("Unexpected execution for an idle worker")
+        def handler(grant):
+            raise AssertionError("Unexpected execution for an idle worker")
+
+        registry, capability_policy = _agent_execution_registry(handler)
 
         agent = WorkerAgent(
             identity, secret, post, _agent_metrics,
-            executor=Executor(), execution_transport=Transport(),
+            handler_registry=registry,
+            capability_policy=capability_policy,
+            execution_transport=Transport(),
             execution_config=WorkerExecutionConfig(poll_interval=0.05),
         )
 
@@ -1089,20 +1115,23 @@ def test_agent_malformed_heartbeat_challenge_fails_closed():
                 execution_calls.append(path)
                 raise AssertionError("Unsafe execution request")
 
-        class Executor:
-            def execute(self, grant):
-                raise AssertionError("Unsafe execution")
+        def handler(grant):
+            raise AssertionError("Unsafe execution")
+
+        registry, capability_policy = _agent_execution_registry(handler)
 
         agent = WorkerAgent(
             identity, secret, post, _agent_metrics,
-            executor=Executor(), execution_transport=Transport(),
+            handler_registry=registry,
+            capability_policy=capability_policy,
+            execution_transport=Transport(),
         )
         with pytest.raises(WorkerProtocolError, match="Invalid heartbeat challenge"):
             agent.run_forever()
         assert execution_calls == []
 
 
-def test_agent_uses_execution_only_with_an_explicit_executor_and_transport():
+def test_agent_uses_execution_only_with_a_policy_and_registry_bound_executor():
     identity = _agent_identity()
     secret = generate_node_secret()
     agent = WorkerAgent(identity, secret, lambda path, body: None, _agent_metrics)
@@ -1110,5 +1139,10 @@ def test_agent_uses_execution_only_with_an_explicit_executor_and_transport():
 
     with pytest.raises(ValueError, match="explicit executor"):
         WorkerAgent(identity, secret, lambda path, body: None, _agent_metrics, execution_transport=object())
-    with pytest.raises(ValueError, match="transport"):
-        WorkerAgent(identity, secret, lambda path, body: None, _agent_metrics, executor=object())
+    with pytest.raises(ValueError, match="HandlerExecutor"):
+        WorkerAgent(
+            identity, secret, lambda path, body: None, _agent_metrics,
+            executor=object(),
+            capability_policy=CapabilityPolicy({}),
+            execution_transport=object(),
+        )

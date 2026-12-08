@@ -241,3 +241,16 @@ class CapabilityValidator:
             statuses=statuses,
             issues=tuple(issues),
         )
+
+
+def verified_task_types(result: VerifiedCapabilities) -> tuple[TaskType, ...]:
+    """Return the sorted task types whose handlers passed policy validation."""
+
+    return tuple(sorted(
+        (
+            task_type
+            for task_type, status in result.statuses.items()
+            if status is CapabilityValidationStatus.VERIFIED
+        ),
+        key=lambda task_type: task_type.value,
+    ))
