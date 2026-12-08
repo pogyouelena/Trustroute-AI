@@ -23,6 +23,7 @@ from backend.api.routes_worker import router as worker_router
 
 from backend.audit.audit_logger import AuditLogger, AuditWriteError, JSONLAuditLogger
 from backend.audit.audit_models import AuditActorID
+from backend.database.repository import SQLiteRepository
 from backend.nodes.registry import NodeRegistry
 from backend.scheduler.engine import SchedulerEngine
 from backend.scheduler.router import SchedulerRouter
@@ -34,7 +35,11 @@ from backend.tasks.registry import TaskRegistry
 from backend.tasks.service import TaskService
 from backend.tasks.task_queue import TaskQueue
 
-from backend.core.config import load_admin_credentials, load_node_secrets
+from backend.core.config import (
+    load_admin_credentials,
+    load_database_url,
+    load_node_secrets,
+)
 
 from backend.security.identity import (
     IdentityAuthenticator
@@ -51,6 +56,15 @@ async def _execution_lifespan(
     with app.state._execution_lifespan_lock:
         if hasattr(app.state, "execution_runner"):
             raise RuntimeError("Controller execution lifespan is already active")
+
+        repository = getattr(app.state, "repository", None)
+        if repository is not None:
+            try:
+                repository.initialize()
+                app.state.node_registry.hydrate()
+            except Exception:
+                repository.close()
+                raise
 
         task_service = TaskService(TaskRegistry(), TaskQueue())
         dispatcher = ExecutionDispatcher(
@@ -82,6 +96,10 @@ async def _execution_lifespan(
             del app.state.execution_dispatcher
             del app.state.task_service
 
+        repository = getattr(app.state, "repository", None)
+        if repository is not None:
+            repository.close()
+
 
 def create_app(
     node_secrets: dict[str, str] | None = None,
@@ -89,6 +107,8 @@ def create_app(
     audit_logger: AuditLogger | None = None,
     execution_tick_interval: float = 1.0,
     execution_max_tasks_per_tick: int = 16,
+    database_url: str | None = None,
+    repository: SQLiteRepository | None = None,
 ):
 
     app = FastAPI(
@@ -106,10 +126,46 @@ def create_app(
     )
     app.state._execution_lifespan_lock = Lock()
 
-    # Node registry
-    app.state.node_registry = NodeRegistry(
-        heartbeat_timeout=15
+    # Optional durable node/trust/runtime persistence.
+    if repository is not None and not isinstance(repository, SQLiteRepository):
+        raise TypeError("repository must be a SQLiteRepository")
+
+    active_repository = repository
+    if active_repository is None:
+        configured_url = (
+            database_url
+            if database_url is not None
+            else load_database_url()
+        )
+        if configured_url is not None:
+            active_repository = SQLiteRepository.from_url(configured_url)
+
+    if active_repository is not None:
+        try:
+            active_repository.initialize()
+        except Exception:
+            active_repository.close()
+            raise
+
+    app.state.repository = active_repository
+    app.state.database = (
+        active_repository.database
+        if active_repository is not None
+        else None
     )
+
+    # Node registry (hydrated from SQLite when persistence is enabled).
+    node_registry = NodeRegistry(
+        heartbeat_timeout=15,
+        repository=active_repository,
+    )
+    if active_repository is not None:
+        try:
+            node_registry.hydrate()
+        except Exception:
+            active_repository.close()
+            raise
+    app.state.node_registry = node_registry
 
     effective_node_secrets = load_node_secrets() if node_secrets is None else dict(node_secrets)
 

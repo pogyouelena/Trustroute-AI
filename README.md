@@ -1093,3 +1093,58 @@ Useful indexes cover task status/order, queue order, attempt task/status/epoch, 
 - SQL values that will be inserted by later repository methods must be derived from the existing Pydantic models; the schema follows those model fields but does not yet provide JSON validation for every column.
 
 Focused coverage lives in `tests/test_database.py`.
+
+## Node, Trust & Runtime persistence (Stage 4.6.2)
+
+`backend/database/repository.py` now implements typed node persistence, and `NodeRegistry` accepts an optional `SQLiteRepository`. Persistence remains opt-in: without a configured `DATABASE_URL`, the Controller creates no database and keeps the previous in-memory behavior.
+
+### Repository methods
+
+- `save_node(node)` — inserts one complete non-secret `ComputeNode` snapshot (identity, Trust, Runtime) before it is published in memory.
+- `get_node(node_id)` / `list_nodes()` / `load_nodes()` — validate persisted JSON back into the existing `NodeIdentity`, `NodeTrust`, `NodeRuntime`, and `ComputeNode` models.
+- `save_trust(node_id, trust, expected_version=...)` — conditional optimistic update of the Trust JSON and `trust_version`; a mismatch raises `RepositoryVersionConflict`.
+- `save_runtime(node_id, runtime, last_heartbeat_at=...)` — updates only Runtime JSON/status and diagnostics; Trust and Trust version are untouched.
+
+Persisted records are rejected as `RepositoryDataError` if JSON is corrupt, the identity key does not match, the Trust version mirror disagrees, or the Runtime status mirror disagrees. Database failures are propagated; they are never treated as success.
+
+### Startup hydration and restart behavior
+
+When a Controller starts with a configured database:
+
+1. All persisted nodes are loaded and validated.
+2. Identity metadata and Trust state (status, version, allowed data classes, expiry, approval metadata) are restored exactly.
+3. Runtime diagnostics (metrics, last heartbeat) are retained, but **Runtime status is forced to `OFFLINE`** with reason `Controller restart; awaiting heartbeat`.
+4. Heartbeat timers are reset. Recovered nodes cannot receive offers until a fresh authenticated heartbeat and the normal PolicyEngine/runtime checks pass.
+5. No node is auto-approved, no Trust version is changed by restart, and Trust/Runtime remain independent.
+
+Recovered Runtime is also written back to SQLite as OFFLINE so persisted state cannot remain executable-looking after a restart.
+
+### Re-registration after Controller restart
+
+A recovered node may re-register once with the same signed registration digest (all identity fields except the Controller-owned `created_at`). This preserves the existing Worker challenge/HMAC reconnection model without storing secrets. Trust and Trust version are preserved. A second duplicate registration in the same Controller lifetime is still rejected, matching the previous contract; changed identity material is rejected.
+
+### Application lifecycle
+
+`create_app()` accepts optional `database_url=`/`repository=` arguments and otherwise reads `DATABASE_URL`. When configured:
+
+- the database and schema are initialized before serving; initialization failure aborts startup (no in-memory fallback);
+- the NodeRegistry is hydrated and exposed through `app.state.node_registry`, with `app.state.repository`/`app.state.database` for lifecycle diagnostics;
+- the execution lifespan reopens the database and re-hydrates nodes on re-entry;
+- database resources are closed cleanly during shutdown.
+
+Without `DATABASE_URL`, `app.state.repository` is `None`, existing isolated test lifespans are unchanged, and no file is created.
+
+### Security boundaries
+
+- Node secrets, HMAC material, API keys, and admin tokens are never passed to or stored in the repository. Worker authentication continues to use the existing environment-backed secret configuration and signed challenge/HMAC flow.
+- Runtime persistence never modifies Trust; Trust updates never modify Runtime. All writes are short SQLite transactions.
+- Optimistic Trust-version conflicts map to the existing `VersionConflict` behavior used by the Trust API.
+
+### Current limitations
+
+- Task, Attempt, Receipt, Audit, and controller-epoch persistence are later Stage 4.6 steps; active tasks are not recovered in this stage.
+- Runtime metrics restored after restart are diagnostic only and are always OFFLINE until a new heartbeat.
+- Node removal/retention, schema migrations beyond version 1, multi-controller synchronization, and encryption at rest remain future work.
+- A Controller process created but never entered through its lifespan holds an open database connection until the process exits.
+
+Focused coverage lives in `tests/test_persistence_nodes.py`; the database foundation suite remains `tests/test_database.py`.

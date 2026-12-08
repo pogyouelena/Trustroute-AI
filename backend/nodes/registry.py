@@ -3,17 +3,24 @@ import time
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 from threading import Lock, RLock
 
+from backend.database.repository import (
+    RepositoryDuplicateNode,
+    RepositoryVersionConflict,
+    SQLiteRepository,
+)
 from backend.models.identity import NodeIdentity
 from backend.models.node import ComputeNode
 
 from backend.models.runtime_state import (
-    ResourceSnapshot
+    ResourceSnapshot,
+    RuntimeStatus,
 )
 from backend.models.trust_state import DataClassification, NodeTrust, TrustStatus
+from backend.security.identity import registration_digest
 
 from backend.monitoring.runtime_manager import (
     RuntimeManager
@@ -56,8 +63,13 @@ class NodeRegistry:
     def __init__(
         self,
         heartbeat_timeout: float = 15.0,
-        clock: Callable[[], float] = time.monotonic
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        repository: SQLiteRepository | None = None,
     ):
+
+        if repository is not None and not isinstance(repository, SQLiteRepository):
+            raise TypeError("repository must be a SQLiteRepository")
 
         self._nodes: dict[str, ComputeNode] = {}
         self._trust_locks: dict[str, Lock] = {}
@@ -72,6 +84,59 @@ class NodeRegistry:
 
         self._runtime_manager = RuntimeManager()
         self._trust_manager = TrustManager()
+        self._repository = repository
+        self._recovered_node_ids: set[str] = set()
+
+    @property
+    def repository(self) -> SQLiteRepository | None:
+        return self._repository
+
+    def hydrate(self) -> list[ComputeNode]:
+        """Restore persisted nodes with Runtime forced OFFLINE.
+
+        Trust (including status, version, expiration, and allowed classes) is
+        restored exactly. Runtime metrics are retained only as diagnostics;
+        heartbeat timers are reset and no recovered node is executable until a
+        fresh authenticated heartbeat.
+        """
+
+        if self._repository is None:
+            return []
+
+        persisted = self._repository.load_nodes()
+        recovered: dict[str, ComputeNode] = {}
+
+        for node in persisted:
+            offline_runtime = node.runtime.model_copy(update={
+                "status": RuntimeStatus.OFFLINE,
+                "reason": "Controller restart; awaiting heartbeat",
+                "updated_at": datetime.now(timezone.utc),
+            })
+            recovered[node.identity.node_id] = node.model_copy(update={
+                "runtime": offline_runtime,
+            })
+
+        # Persist the forced-OFFLINE diagnostics before publishing them in
+        # memory, so a failed write cannot result in stale ONLINE state being
+        # treated as durable.
+        for node in recovered.values():
+            self._repository.save_runtime(
+                node.identity.node_id,
+                node.runtime,
+                last_heartbeat_at=node.runtime.last_heartbeat,
+            )
+
+        with self._lock:
+            self._nodes = recovered
+            self._trust_locks = {
+                node_id: Lock() for node_id in recovered
+            }
+            self._heartbeat_times.clear()
+            self._recovered_node_ids = set(recovered)
+
+        return [
+            node.model_copy(deep=True) for node in recovered.values()
+        ]
 
     def register(
         self,
@@ -81,8 +146,22 @@ class NodeRegistry:
         with self._lock:
 
             node_id = identity.node_id
+            existing = self._nodes.get(node_id)
 
-            if node_id in self._nodes:
+            if existing is not None:
+                # After a Controller restart, a Worker with the same signed
+                # registration digest reconnects once without a new trust
+                # decision. A duplicate registration in the same Controller
+                # lifetime remains rejected, as before.
+                if (
+                    self._repository is not None
+                    and node_id in self._recovered_node_ids
+                    and registration_digest(existing.identity)
+                    == registration_digest(identity)
+                ):
+                    self._recovered_node_ids.discard(node_id)
+                    return existing.model_copy(deep=True)
+
                 raise ValueError(
                     f"Node already exists: {node_id}"
                 )
@@ -91,8 +170,17 @@ class NodeRegistry:
                 identity=identity.model_copy(deep=True)
             )
 
+            if self._repository is not None:
+                try:
+                    self._repository.save_node(node)
+                except RepositoryDuplicateNode:
+                    raise ValueError(
+                        f"Node already exists: {node_id}"
+                    ) from None
+
             self._trust_locks[node_id] = Lock()
             self._nodes[node_id] = node
+            self._recovered_node_ids.discard(node_id)
 
             return node.model_copy(deep=True)
 
@@ -230,6 +318,20 @@ class NodeRegistry:
 
             updated_trust = transition(current_trust.model_copy(deep=True))
 
+            if self._repository is not None:
+                try:
+                    self._repository.save_trust(
+                        node_id,
+                        updated_trust,
+                        expected_version=current_trust.version,
+                    )
+                except RepositoryVersionConflict as error:
+                    raise VersionConflict(
+                        node_id,
+                        error.expected_version,
+                        error.actual_version,
+                    ) from None
+
             with self._lock:
                 # Build the detached response using the latest runtime before committing.
                 snapshot = node.model_copy(deep=True)
@@ -259,13 +361,28 @@ class NodeRegistry:
             if node is None:
                 raise KeyError(node_id)
 
-            self._refresh_runtime(node_id)
+            original_runtime = node.runtime.model_copy(deep=True)
 
-            node.runtime = self._runtime_manager.update(
-                current=node.runtime,
-                metrics=metrics,
-                node_type=node.identity.node_type
-            )
+            try:
+                self._refresh_runtime(node_id)
+
+                updated_runtime = self._runtime_manager.update(
+                    current=node.runtime,
+                    metrics=metrics,
+                    node_type=node.identity.node_type
+                )
+
+                if self._repository is not None:
+                    self._repository.save_runtime(
+                        node_id,
+                        updated_runtime,
+                        last_heartbeat_at=datetime.now(timezone.utc),
+                    )
+            except Exception:
+                node.runtime = original_runtime
+                raise
+
+            node.runtime = updated_runtime
 
             self._heartbeat_times[node_id] = (
                 self._clock()
