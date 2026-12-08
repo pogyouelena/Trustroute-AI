@@ -322,4 +322,142 @@ The Scheduler selects the GPU Worker; `Poll → Start → CUDA embedding inferen
 
 **Memory:** the development target is an NVIDIA GeForce RTX 5060 Laptop GPU with 8 GB VRAM (measured CUDA device: capability 12.0, CUDA runtime 12.8). The fp32 model weights are roughly 0.5 GB; the Handler declares a 2 GB minimum GPU memory requirement and batches at most 8 short texts. CUDA out-of-memory returns a safe failure Result instead of crashing the Worker.
 
-Other production GPU/CUDA/LLM handlers remain outside this stage. The Worker continues to require HTTPS for remote Controllers.
+## Cloud LLM handler (Chat Completions)
+
+`worker/handlers/cloud_llm.py` provides `CloudLlmHandler`, a real text-generation capability for the existing `TaskType.LLM_INFERENCE` (no new TaskType was added). It calls an **OpenAI-compatible Chat Completions** endpoint (`POST {base_url}/chat/completions`) configured exclusively by the Worker administrator. No LLM SDK was added: the production provider uses the Python standard library `http.client` with verified TLS, bounded reads, explicit timeouts, and no redirect following. CPU and GPU Workers are unaffected.
+
+### API configuration (environment variables)
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `TRUSTROUTE_LLM_BASE_URL` | yes | — | API root, e.g. `https://api.openai.com/v1`; remote endpoints must be HTTPS |
+| `TRUSTROUTE_LLM_API_KEY` | yes | — | Bearer API key; never put it in task payloads, code, or README examples |
+| `TRUSTROUTE_LLM_MODEL` | yes | — | Provider model name sent in every request |
+| `TRUSTROUTE_LLM_TIMEOUT_SECONDS` | no | `30` | Read timeout for one request, `0 < t <= 300`; connect timeout is capped at 10 s |
+| `TRUSTROUTE_LLM_MAX_OUTPUT_TOKENS` | no | `1024` | Local maximum `max_tokens`, `1..8192` |
+
+Export these into the Worker process environment (the `.env.worker` identity file is not used for LLM credentials). Incomplete or invalid configuration fails closed. Example with a placeholder (never a real key):
+
+```powershell
+$env:TRUSTROUTE_LLM_BASE_URL = "https://api.example.com/v1"
+$env:TRUSTROUTE_LLM_API_KEY  = "<inject-from-secret-manager>"
+$env:TRUSTROUTE_LLM_MODEL    = "provider-model-name"
+$env:TRUSTROUTE_LLM_TIMEOUT_SECONDS = "30"
+$env:TRUSTROUTE_LLM_MAX_OUTPUT_TOKENS = "1024"
+```
+
+The endpoint is `https://api.example.com/v1/chat/completions`. Only loopback `http://127.0.0.1`/`localhost` URLs are accepted for plain HTTP local development; remote URLs must be HTTPS. TLS certificate and hostname verification stay enabled. The handler sends exactly one request per authorized task and never retries automatically, so a provider that may have accepted a request is not billed twice.
+
+### Worker startup
+
+```python
+from backend.monitoring.resource_monitor import ResourceMonitor
+from worker.agent import WorkerAgent
+from worker.config import load_worker_config
+from worker.handlers import (
+    create_cloud_llm_capability_policy,
+    create_cloud_llm_handler_registry,
+)
+from worker.transport import HttpTransport
+
+registry = create_cloud_llm_handler_registry()  # reads and validates the environment
+policy = create_cloud_llm_capability_policy()   # llm_generation + cloud_llm
+
+config = load_worker_config()
+transport = HttpTransport(config.controller_url, timeout=config.http_timeout)
+monitor = ResourceMonitor(gpu_index=config.gpu_index)
+agent = WorkerAgent(
+    config.identity, config.secret, transport.post, monitor.get_all_metrics,
+    interval=config.heartbeat_interval,
+    handler_registry=registry,
+    capability_policy=policy,
+    execution_transport=transport,
+)
+agent.run_forever()
+```
+
+The verified signed identity declares exactly the task capability `llm_generation` and the resource capability `cloud_llm`. A Worker with missing/invalid LLM configuration advertises neither and never receives LLM tasks; existing CPU/GPU capabilities are unaffected.
+
+### Input protocol (schema version 1)
+
+```json
+{
+  "schema_version": 1,
+  "prompt": "Explain how AI compute scheduling works.",
+  "system_prompt": "You are a technical assistant.",
+  "max_tokens": 512,
+  "temperature": 0.3
+}
+```
+
+- `schema_version` must be the integer `1` (`true` and `"1"` are rejected).
+- `prompt` must be a non-empty string of at most 16 KiB UTF-8.
+- `system_prompt` is optional; when present it must be a non-empty string of at most 8 KiB UTF-8.
+- `max_tokens` is optional, must be a positive integer and may not exceed `TRUSTROUTE_LLM_MAX_OUTPUT_TOKENS` (default 1024; `1..8192` allowed locally).
+- `temperature` is optional, must be a finite number in `0.0..2.0`.
+- Unknown fields, invalid Unicode, and oversized inputs are rejected with the existing `invalid_task_input` failure Result before any provider call. The final request body is capped at 64 KiB.
+- Task input cannot override the API key, endpoint, or model; those come only from the Worker environment.
+
+The request sent to the provider is `{"model": <configured>, "messages": [system?, user], "max_tokens": <resolved>, "temperature": <if supplied>}`.
+
+### Output protocol (schema version 1)
+
+```json
+{
+  "schema_version": 1,
+  "model": "configured-model",
+  "text": "Generated response...",
+  "usage": {
+    "prompt_tokens": 20,
+    "completion_tokens": 80,
+    "total_tokens": 100
+  },
+  "finish_reason": "stop"
+}
+```
+
+The provider response is strictly validated: non-object/malformed JSON, missing choices/message/content, missing or invalid `usage` (non-negative integers), non-string `finish_reason`, non-`stop` completion reasons, and oversized output (over 64 KiB of generated text) are rejected. `finish_reason: "length"` maps to an output-limit failure. The output never contains the API key, authentication headers, or the raw request.
+
+### Error handling
+
+Failures are mapped to sanitized `ExecutionError` subclasses and follow the existing Worker failure Result/Receipt path (`error_code: "execution_failed"`): configuration errors, authentication (401/403), request rejection (other 4xx), rate limiting (429), provider 5xx, connection failure, timeout, malformed/over-limit response, and output truncation. Error messages never include the key, request body, response body, or headers, and no automatic retry is performed.
+
+### Submitting an LLM task
+
+Until a public submission API exists, create the task through the trusted Controller-side `TaskService`:
+
+```python
+task = app.state.task_service.submit_task(TaskRequest(
+    task_type=TaskType.LLM_INFERENCE,
+    required_capabilities=["llm_generation", "cloud_llm"],
+    payload={
+        "schema_version": 1,
+        "prompt": "Explain how AI compute scheduling works.",
+        "max_tokens": 128,
+        "temperature": 0.2,
+    },
+))
+```
+
+The Scheduler selects the Cloud LLM Worker; `Poll → Start → Chat Completions request → Result → Receipt` completes the task as `COMPLETED`. The complete chain (and the CPU/GPU isolation) is covered with a mock provider in `tests/test_cloud_llm_handler.py`, so automated tests never spend real API credits.
+
+### Manual real-API smoke test
+
+After exporting the environment variables with real credentials, run one real request:
+
+```powershell
+python -m scripts.cloud_llm_smoke --prompt "Explain AI compute scheduling in one sentence."
+```
+
+It prints only the model, finish reason, token usage, text length, and a short preview. The API key, endpoint headers, and raw request are never printed. There is no automatic retry.
+
+### Security boundaries and limitations
+
+- The API key is read only from `TRUSTROUTE_LLM_API_KEY`; it is not logged, returned, or accepted from task payloads.
+- Endpoint and model are administrator-owned; task callers can only choose prompt/system prompt/output cap/temperature.
+- Remote endpoints require HTTPS with certificate verification; redirects are never followed; responses are bounded to 1 MiB and requests to 64 KiB.
+- Health/initialization validates configuration only and makes no paid API call; provider authentication is checked on the first authorized task.
+- This MVP supports one non-streaming Chat Completions call per task. It does not implement tool calling, web search, multi-turn conversation, local token counting, or streaming; `usage` and `finish_reason` are taken from the validated provider response.
+- The provider must be OpenAI-compatible; provider-specific response extensions are ignored/strictly rejected when outside the protocol above.
+
+Other production GPU/CUDA providers and LLM agent/tool features remain outside this stage. The Worker continues to require HTTPS for remote Controllers.
