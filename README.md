@@ -158,4 +158,73 @@ If Result submission is unconfirmed, the Worker retains one independent, validat
 
 `agent.request_stop()` and Ctrl+C in the managed agent interrupt waits and stop new Poll or Start operations. A Poll already sent can finish, and an offer received during shutdown is ignored. A Start challenge can finish without sending the Start POST. A Start already sent can return a verified grant, which the Worker processes before shutdown. An authorized computation can finish and submit its final bounded Result batch. Shutdown interrupts retry delays, allows an in-flight submission to finish, and preserves any unresolved pending result without starting a new recovery cycle. Heartbeat remains active through the normal drain, then both owned threads are joined. A fatal heartbeat identity failure prevents a newly returned grant from reaching the executor. An indefinitely blocked synchronous handler can delay shutdown indefinitely.
 
+## CPU sentiment classification handler
+
+`worker/handlers/cpu_classification.py` provides the first real local computation handler, `CpuSentimentClassificationHandler`, for `TaskType.CLASSIFICATION`. It is a deterministic rule-based English lexicon classifier implemented with the Python standard library. It is not a trained machine-learning model and not an LLM: it downloads no model, uses no GPU, calls no external API, and performs no file access, subprocess creation, or dynamic code execution.
+
+Input schema version 1 (unknown fields are rejected):
+
+```json
+{"schema_version": 1, "text": "The service is excellent and reliable."}
+```
+
+- `schema_version` must be the integer `1`; `true` and `"1"` are rejected.
+- `text` must be a non-empty string of at most 16 KiB UTF-8 and at most 512 tokens.
+- Invalid Unicode, unknown or missing fields, oversized text, and excess token counts raise the existing `InvalidTaskInput`. The Worker then submits the existing `invalid_task_input` failure Result and the computation routine does not run. Raw input is never logged or included in error messages.
+
+Output schema version 1:
+
+```json
+{
+  "schema_version": 1,
+  "label": "positive",
+  "scores": {"positive": 2, "negative": 0},
+  "token_count": 6,
+  "matched_terms": {"positive": ["excellent", "reliable"], "negative": []},
+  "method": "cpu_lexicon_v1"
+}
+```
+
+Algorithm: lowercase the text, tokenize ASCII English words with a regular expression, and count exact-word hits against a fixed positive set (`good, great, excellent, happy, love, useful, reliable, fast, safe, success`) and negative set (`bad, poor, terrible, unhappy, hate, useless, unreliable, slow, unsafe, failure`). More positive hits produce `positive`; more negative hits produce `negative`; a tie, including no hits, produces `neutral`. At most 10 distinct matched terms are reported per polarity. Identical input always produces identical output, and the output never contains the original text.
+
+Register and run it through the explicit factories (no capability is enabled implicitly):
+
+```python
+from backend.monitoring.resource_monitor import ResourceMonitor
+from worker.agent import WorkerAgent
+from worker.config import load_worker_config
+from worker.handlers import (
+    create_cpu_capability_policy,
+    create_cpu_handler_registry,
+)
+from worker.transport import HttpTransport
+
+registry = create_cpu_handler_registry()   # CLASSIFICATION handler only
+policy = create_cpu_capability_policy()    # classification + cpu_compute
+
+config = load_worker_config()
+transport = HttpTransport(config.controller_url, timeout=config.http_timeout)
+monitor = ResourceMonitor(gpu_index=config.gpu_index)
+agent = WorkerAgent(
+    config.identity, config.secret, transport.post, monitor.get_all_metrics,
+    interval=config.heartbeat_interval,
+    handler_registry=registry,
+    capability_policy=policy,
+    execution_transport=transport,
+)
+agent.run_forever()
+```
+
+The verified signed identity declares exactly the task capability `classification` and the resource capability `cpu_compute`. Until a public submission API exists, a task can be created through the Controller-side trusted `TaskService`:
+
+```python
+task = app.state.task_service.submit_task(TaskRequest(
+    task_type=TaskType.CLASSIFICATION,
+    required_capabilities=["classification"],
+    payload={"schema_version": 1, "text": "The service is excellent and reliable."},
+))
+```
+
+The Scheduler then selects the Worker; `Poll → Start → CPU computation → Result` returns a `ResultReceipt` (verified with its digest binding) and the Controller task reaches `COMPLETED`. The complete chain is exercised over the real Worker HTTP APIs in `tests/test_cpu_classification_handler.py`.
+
 Production GPU, CUDA, and LLM handlers are outside this stage. The Worker continues to require HTTPS for remote Controllers.
