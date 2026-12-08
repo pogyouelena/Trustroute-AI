@@ -82,14 +82,15 @@ if offer is not None:
 
 ## Standalone Worker execution loop
 
-The existing `python -m worker.agent` entry point remains registration and heartbeat only. To enable execution, pass an explicit `Executor` and an execution transport to `WorkerAgent`, then call `run_forever()`. With the built-in `HttpTransport`, registration, heartbeat, and execution can share a transport configured once at startup. Each request owns and closes its own connection. Custom shared transports must support concurrent requests.
+The existing `python -m worker.agent` entry point remains registration and heartbeat only. To enable execution, configure explicit local handlers with a `HandlerRegistry` and pass it with an execution transport to `WorkerAgent`, then call `run_forever()`. With the built-in `HttpTransport`, registration, heartbeat, and execution can share a transport configured once at startup. Each request owns and closes its own connection. Custom shared transports must support concurrent requests.
 
 ```python
 from backend.models.task import TaskType
 from backend.monitoring.resource_monitor import ResourceMonitor
 from worker.agent import WorkerAgent
 from worker.config import load_worker_config
-from worker.executor import ExecutionError, ExecutionOutcome, HandlerExecutor
+from worker.executor import ExecutionError, ExecutionOutcome
+from worker.handler_registry import HandlerRegistry, HandlerSpec
 from worker.transport import HttpTransport
 
 
@@ -100,19 +101,43 @@ def count_items(grant):
     return ExecutionOutcome(success=True, output={"count": len(payload["items"])})
 
 
+def validate_items(grant):
+    payload = grant.request.payload
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        raise ValueError("items are required")
+
+
+registry = HandlerRegistry([
+    HandlerSpec(
+        task_type=TaskType.CLASSIFICATION,
+        capabilities=("classification",),
+        handler=count_items,
+        validate_input=validate_items,
+    ),
+])
 config = load_worker_config()
 transport = HttpTransport(config.controller_url, timeout=config.http_timeout)
 monitor = ResourceMonitor(gpu_index=config.gpu_index)
 agent = WorkerAgent(
     config.identity, config.secret, transport.post, monitor.get_all_metrics,
     interval=config.heartbeat_interval,
-    executor=HandlerExecutor({TaskType.CLASSIFICATION: count_items}),
+    handler_registry=registry,
     execution_transport=transport,
 )
 agent.run_forever()
 ```
 
-The example is a deterministic test computation. Register only local handlers that the Worker can actually run. A handler receives an authorized `ExecutionRequest` and returns `ExecutionOutcome`. The loop binds the result to the grant and measures latency with a monotonic clock. Unsupported tasks, handler failures, and invalid or oversized output produce fixed failure codes. Execution status is local and does not change reported metrics, capabilities, trust, or Controller lifecycle state.
+The registry initializes and health checks every configured handler before registration. Only ready handlers contribute to the signed registration capabilities and to the execution mapping, so a Worker never declares a capability it cannot execute. Static `NodeType` capability defaults apply to heartbeat-only mode and are replaced, not extended, in registry mode. When no handler is ready, the Worker still registers and heartbeats but declares no compute capabilities and does not Poll.
+
+`HandlerSpec` entries carry the task type, capability tags, a validated resource requirement descriptor, and optional initialization, health check, and input validation callables. Duplicate task type mappings raise `HandlerConfigurationError` before any handler runs; initialization or health check failures are isolated to that handler while independent ready handlers continue. The read-only ready snapshot exposes capabilities, the handler mapping, validators, and resource descriptors.
+
+Readiness is evaluated again before each Poll, before a Start transition, and inside the client's `before_send` guard immediately before the signed Start POST. If any declared handler becomes unhealthy, the Worker stops new Poll and Start operations while an already authorized computation and unresolved Result continue through the existing lifecycle. Health loss does not stop heartbeats, does not re-register the identity, does not trigger Controller redispatch, and does not notify the Controller: the Controller may keep treating the node as eligible until its runtime or trust state changes. A handler that was unready at construction is not added later, because registration capabilities are fixed by the signed snapshot.
+
+Input validators run after the Start grant is fully authorized and before the handler. Unsupported task types and rejected input follow the existing failure-result and receipt flow with fixed failure codes (`unsupported_task_type`, `invalid_task_input`); the computation handler is not invoked.
+
+The loop binds the result to the grant and measures latency with a monotonic clock. Handler failures and invalid or oversized output produce fixed failure codes. Execution status is local and does not change reported metrics, capabilities, trust, or Controller lifecycle state.
+
+Explicit `required_capabilities` are recommended on tasks. A task with an empty capability requirement can be routed to a Worker without a matching handler; the failure-result flow then reports `unsupported_task_type`. The legacy `executor=` injection remains supported for compatibility, keeps the identity's configured capabilities, and cannot be combined with a `HandlerRegistry`.
 
 The agent verifies registration and the first signed heartbeat before Poll. Heartbeats continue on their own thread while computation or Result submission blocks. A transient heartbeat failure pauses new Poll and Start operations while the agent reconnects. Fatal heartbeat authentication, identity, or protocol errors stop execution, as does an execution `401` received before heartbeat detects a Controller restart.
 

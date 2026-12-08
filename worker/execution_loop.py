@@ -29,7 +29,7 @@ from worker.errors import (
     WorkerTransportError,
 )
 from worker.execution_client import MAX_RESULT_RETRY_ATTEMPTS, PollOffer, WorkerExecutionClient
-from worker.executor import ExecutionOutcome, Executor, UnsupportedTaskType
+from worker.executor import ExecutionOutcome, Executor, InvalidTaskInput, UnsupportedTaskType
 
 
 _logger = logging.getLogger(__name__)
@@ -294,6 +294,8 @@ class WorkerExecutionLoop:
             outcome = self._executor.execute(grant)
         except UnsupportedTaskType:
             failure = "unsupported_task_type"
+        except InvalidTaskInput:
+            failure = "invalid_task_input"
         except Exception:
             failure = "execution_failed"
         latency_ms = max(0.0, (self._clock() - started) * 1000)

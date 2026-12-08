@@ -41,6 +41,7 @@ from worker.errors import (
 
 from worker.execution_client import WorkerExecutionClient
 from worker.execution_loop import WorkerExecutionConfig, WorkerExecutionLoop
+from worker.handler_registry import HandlerRegistry
 from worker.transport import HttpTransport
 
 
@@ -61,6 +62,7 @@ class WorkerAgent:
         sleep=time.sleep,
         *,
         executor=None,
+        handler_registry=None,
         execution_transport=None,
         execution_config=None
     ):
@@ -78,25 +80,54 @@ class WorkerAgent:
         self.registered = False
 
         self.execution_loop = None
+        self._handler_registry = None
         self._heartbeat_stop = Event()
         self._heartbeat_ready = Event()
         self._execution_stop = Event()
         self._heartbeat_error = None
         self._run_lock = Lock()
 
-        if executor is None:
+        if handler_registry is not None:
+
+            if not isinstance(handler_registry, HandlerRegistry):
+                raise ValueError("Invalid Handler registry")
+
+            if executor is not None:
+                raise ValueError(
+                    "A Handler registry cannot be combined "
+                    "with a legacy executor"
+                )
+
+            if execution_transport is None:
+                raise ValueError(
+                    "Worker execution requires an execution transport"
+                )
+
+            # Registration capabilities and the execution mapping are derived
+            # from the same read-only ready snapshot. Static NodeType defaults
+            # are replaced here, never merged into execution-mode identity.
+            self.identity = identity.model_copy(update={
+                "capabilities": list(handler_registry.capabilities),
+            })
+            self._handler_registry = handler_registry
+            executor = handler_registry.executor
+
+        elif executor is None:
+
             if execution_transport is not None or execution_config is not None:
                 raise ValueError("Worker execution requires an explicit executor")
-        else:
+
+        if executor is not None:
+
             client = WorkerExecutionClient(
-                identity.node_id, secret, execution_transport,
+                self.identity.node_id, secret, execution_transport,
                 sleep=self._execution_stop.wait,
             )
             self.execution_loop = WorkerExecutionLoop(
                 client, executor,
                 config=execution_config if execution_config is not None else WorkerExecutionConfig(),
                 clock=clock,
-                ready=self._heartbeat_ready.is_set,
+                ready=self._execution_ready,
                 stop_signal=self._execution_stop,
             )
 
@@ -330,6 +361,23 @@ class WorkerAgent:
             raise self._heartbeat_error
         if execution_errors:
             raise execution_errors[0]
+
+    def _execution_ready(self):
+        """Return whether new Poll and Start operations are permitted.
+
+        The heartbeat must be current and every handler declared at
+        registration must still be healthy. Pending results and already
+        authorized computations are not gated here, so they can drain through
+        the existing lifecycle. The Controller is not notified by this gate.
+        """
+
+        if (
+            self._handler_registry is not None
+            and not self._handler_registry.ready()
+        ):
+            return False
+
+        return self._heartbeat_ready.is_set()
 
     def request_stop(self):
         """Stop new execution, allowing authorized work to finish before heartbeat stops."""

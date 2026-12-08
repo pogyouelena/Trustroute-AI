@@ -1,6 +1,6 @@
 """Explicitly configured computation handlers for authorized Worker grants."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -16,12 +16,22 @@ class ExecutionOutcome:
     output: object = field(default=None, repr=False)
 
 
+class Handler(Protocol):
+    """Compute an outcome from an authorized grant without assigning its identity."""
+
+    def __call__(self, grant: ExecutionRequest, /) -> ExecutionOutcome: ...
+
+
 class ExecutionError(RuntimeError):
     """An expected failure of a configured computation handler."""
 
 
 class UnsupportedTaskType(ExecutionError):
     """This Worker has no handler registered for the authorized task type."""
+
+
+class InvalidTaskInput(ExecutionError):
+    """An authorized task's input failed the local handler validation."""
 
 
 class Executor(Protocol):
@@ -31,7 +41,7 @@ class Executor(Protocol):
 class HandlerExecutor:
     """Dispatch using a local allowlist keyed by the authorized task type."""
 
-    def __init__(self, handlers: Mapping[TaskType, Callable[[ExecutionRequest], ExecutionOutcome]]):
+    def __init__(self, handlers: Mapping[TaskType, Handler]):
         if any(type(task_type) is not TaskType or not callable(handler) for task_type, handler in handlers.items()):
             raise ValueError("Invalid executor handler configuration")
         self._handlers = dict(handlers)
