@@ -227,4 +227,99 @@ task = app.state.task_service.submit_task(TaskRequest(
 
 The Scheduler then selects the Worker; `Poll → Start → CPU computation → Result` returns a `ResultReceipt` (verified with its digest binding) and the Controller task reaches `COMPLETED`. The complete chain is exercised over the real Worker HTTP APIs in `tests/test_cpu_classification_handler.py`.
 
-Production GPU, CUDA, and LLM handlers are outside this stage. The Worker continues to require HTTPS for remote Controllers.
+## GPU embedding handler (CUDA)
+
+`worker/handlers/gpu_embedding.py` provides `GpuEmbeddingHandler`, the first real GPU compute capability, for `TaskType.EMBEDDING`. It runs the multilingual `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` Transformer encoder on an NVIDIA CUDA device and returns 384-dimensional L2-normalized sentence embeddings (mean pooling over token embeddings with the attention mask). It is not an LLM prompt/response flow.
+
+GPU dependencies are optional and separate from the CPU Worker requirements. The versions verified on the development machine are in `requirements-gpu.txt` (PyTorch 2.11.0+cu128, Transformers 5.24.0, CUDA 12.8 runtime, Python 3.14.7):
+
+```powershell
+python -m pip install -r requirements-gpu.txt `
+    --extra-index-url https://download.pytorch.org/whl/cu128
+```
+
+PyTorch and Transformers are imported lazily by `initialize()`; importing `worker.handlers` never downloads or loads a model and does not require the GPU packages. The first initialization downloads the model from the Hugging Face Hub into the local Hugging Face cache (roughly 470 MB). Use `TRUSTROUTE_GPU_MODEL_CACHE` or the `cache_dir=` factory argument to select a configured cache directory, and `TRUSTROUTE_GPU_EMBEDDING_MODEL` or `model_name=` to select a compatible model. The model is loaded exactly once per Handler instance and kept on CUDA.
+
+Input schema version 1 (unknown fields are rejected):
+
+```json
+{
+  "schema_version": 1,
+  "texts": [
+    "TrustRoute AI distributes trusted computing tasks.",
+    "可信计算节点负责执行 AI 推理任务。"
+  ]
+}
+```
+
+- `schema_version` must be the integer `1`; `true` and `"1"` are rejected.
+- `texts` must be a non-empty list of at most 8 non-empty strings.
+- Each text must be at most 8,192 UTF-8 bytes and at most 128 model tokens. Over-limit tokenization is rejected explicitly; inputs are never silently truncated.
+- Invalid Unicode, unknown or missing fields, oversized batches, and oversized texts raise `InvalidTaskInput`, which produces the existing `invalid_task_input` failure Result and never reaches CUDA.
+
+Output schema version 1 (each input text gets one complete 384-value finite vector):
+
+```json
+{
+  "schema_version": 1,
+  "model": "paraphrase-multilingual-MiniLM-L12-v2",
+  "dimensions": 384,
+  "normalized": true,
+  "device": "cuda",
+  "embeddings": [[0.012, -0.023, 0.034]]
+}
+```
+
+The original input text is never returned. CUDA OOM is caught, the CUDA cache is cleared, and the existing execution-failure Result path is used; the Worker never falls back to CPU inference.
+
+Run a GPU Worker with the explicit factories:
+
+```python
+from backend.monitoring.resource_monitor import ResourceMonitor
+from worker.agent import WorkerAgent
+from worker.config import load_worker_config
+from worker.handlers import (
+    create_gpu_embedding_capability_policy,
+    create_gpu_embedding_handler_registry,
+)
+from worker.transport import HttpTransport
+
+registry = create_gpu_embedding_handler_registry()  # loads the model onto CUDA
+policy = create_gpu_embedding_capability_policy()   # embedding + gpu_compute
+
+config = load_worker_config()
+transport = HttpTransport(config.controller_url, timeout=config.http_timeout)
+monitor = ResourceMonitor(gpu_index=config.gpu_index)
+agent = WorkerAgent(
+    config.identity, config.secret, transport.post, monitor.get_all_metrics,
+    interval=config.heartbeat_interval,
+    handler_registry=registry,
+    capability_policy=policy,
+    execution_transport=transport,
+)
+agent.run_forever()
+```
+
+The GPU Worker's verified signed identity declares exactly the task capability `embedding` and the resource capability `gpu_compute`. A CPU Worker declares `classification` and `cpu_compute`; it is never selected for an EMBEDDING task that requires `embedding` and `gpu_compute`. Until a public submission API exists, a GPU task can be created through the trusted Controller-side `TaskService`:
+
+```python
+task = app.state.task_service.submit_task(TaskRequest(
+    task_type=TaskType.EMBEDDING,
+    required_capabilities=["embedding", "gpu_compute"],
+    payload={
+        "schema_version": 1,
+        "texts": [
+            "TrustRoute AI distributes trusted computing tasks.",
+            "可信计算节点负责执行 AI 推理任务。",
+        ],
+    },
+))
+```
+
+The Scheduler selects the GPU Worker; `Poll → Start → CUDA embedding inference → Result → Receipt` completes the Controller task as `COMPLETED`. The full chain and CPU/GPU isolation are exercised over the real Worker HTTP APIs in `tests/test_gpu_embedding_handler.py` on a CUDA-enabled interpreter.
+
+**CUDA unavailable / initialization failure:** the Handler fails closed. `torch.cuda.is_available()` is checked first, the model is moved only to an explicit CUDA device, and the actual parameter devices are re-verified. Any failure excludes the handler from the Registry's fixed ready snapshot, so the Worker advertises no `embedding`/`gpu_compute` capability and admits no GPU task; model-loading failures are never downgraded to CPU. Heartbeat and runtime state remain independent of Handler health.
+
+**Memory:** the development target is an NVIDIA GeForce RTX 5060 Laptop GPU with 8 GB VRAM (measured CUDA device: capability 12.0, CUDA runtime 12.8). The fp32 model weights are roughly 0.5 GB; the Handler declares a 2 GB minimum GPU memory requirement and batches at most 8 short texts. CUDA out-of-memory returns a safe failure Result instead of crashing the Worker.
+
+Other production GPU/CUDA/LLM handlers remain outside this stage. The Worker continues to require HTTPS for remote Controllers.

@@ -1,0 +1,20 @@
+# Optional GPU inference dependencies for worker/handlers/gpu_embedding.py.
+#
+# The CPU classification Handler and the pure registration/heartbeat Worker do
+# not need these packages. Install them only on a Worker that will run the CUDA
+# embedding Handler.
+#
+# This file pins the versions already verified on the development machine
+# (NVIDIA GeForce RTX 5060 Laptop GPU, 8 GB, driver 617.71, CUDA UMD 13.4,
+# Python 3.14.7). The PyTorch CUDA wheel requires the CUDA 12.8 index:
+#
+#   python -m pip install -r requirements-gpu.txt \
+#       --extra-index-url https://download.pytorch.org/whl/cu128
+#
+# Do not replace the CUDA build with a CPU-only torch wheel: the Handler fails
+# closed when CUDA is unavailable and never falls back to CPU inference.
+
+torch==2.11.0+cu128
+transformers==5.24.0
+huggingface_hub==2.4.0
+numpy==2.5.3
