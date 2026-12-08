@@ -1081,13 +1081,13 @@ The initial base schema (JSON payloads stored as TEXT, UTC ISO-8601 timestamp st
 | `queue_entries` | Persisted queue priority + FIFO sequence (ordered by priority DESC, sequence ASC) |
 | `attempts` | Execution attempts, epoch binding, statuses, expiry, result digest |
 | `receipts` | One accepted receipt per attempt (PK/unique attempt constraint, digest) |
-| `audit_events` | Append-only Trust/admin security audit rows (no credentials/headers) |
+| `audit_events` | Append-only Trust/admin/recovery/task security audit rows (no credentials/headers) |
 
 Useful indexes cover task status/order, queue order, attempt task/status/epoch, receipt task, and audit timestamp/action/node. Foreign keys connect tasks/attempts/receipts/queue entries to nodes and tasks; audit events remain standalone security evidence. Audit event IDs are primary keys. No API keys, node secrets, admin tokens, HMAC material, or raw authentication headers belong in any database column.
 
 ### Current limitations
 
-- This stage implements infrastructure only. Trust/Runtime/Task/Attempt/Receipt persistence, startup hydration, restart recovery, and SQLite audit writing are later Stage 4.6 steps.
+- This section describes the Stage 4.6.1 infrastructure only. Later Stage 4.6 steps added Trust/Runtime/Task/Attempt/Receipt persistence, startup hydration, restart recovery, and SQLite audit writing as documented below.
 - The application does not yet consume `DATABASE_URL`; there is no automatic database creation during ordinary tests or app imports.
 - The current concurrency model is one Controller process with one serialized SQLite writer; multi-controller/DB synchronization is not supported.
 - SQL values that will be inserted by later repository methods must be derived from the existing Pydantic models; the schema follows those model fields but does not yet provide JSON validation for every column.
@@ -1253,7 +1253,7 @@ Before the ExecutionRunner starts, the Controller loads and validates all persis
 
 ### Current limitations
 
-- Attempt, Receipt, execution-history, and SQLite Audit persistence remain future work; interrupted tasks cannot be resumed and are failed closed. (Stage 4.6.4 subsequently added Attempt/Receipt persistence; restart recovery remains Stage 4.6.5.)
+- Attempt, Receipt, execution-history and restart recovery were added by later Stage 4.6 steps; SQLite Audit persistence was added by Stage 4.6.6. In this stage, interrupted tasks cannot be resumed and are failed closed.
 - No automatic retry, task migration between Controllers, or multi-controller sequence coordination.
 - Key rotation and re-encryption tooling are not implemented; losing the key makes persisted task content unrecoverable.
 - Cancellation API redesign, new scheduler algorithms, Worker protocol changes, and distributed controllers are out of scope.
@@ -1335,7 +1335,7 @@ The Controller validates transitions and prepares snapshots before writing SQLit
 - This stage does **not** provide exactly-once execution across Controller restarts. That requires Stage 4.6.5 recovery integration and Worker-side deduplication; do not claim exactly-once execution.
 - Attempts and receipts are metadata-only (IDs, status, timestamps, digests); no payload encryption is needed for them. Persisted TaskResult content uses the Stage 4.6.3 encrypted TaskCipher path.
 - Single Controller and one SQLite writer are still assumed; no distributed controllers or multi-writer coordination.
-- Attempt history retention/deletion, receipt reclaim, and SQLite Audit persistence remain future work.
+- Attempt history retention/deletion and receipt reclaim remain future work; SQLite Audit persistence was added by Stage 4.6.6.
 
 Focused coverage lives in `tests/test_persistence_execution.py`; prior suites remain `tests/test_persistence_tasks.py`, `tests/test_persistence_nodes.py`, and `tests/test_database.py`.
 
@@ -1439,7 +1439,8 @@ Task/Attempt/Receipt records unchanged.
   encrypted `TaskCipher` path only.
 - Recovery does not prove that a remote Worker has stopped. There is no exactly-once execution
   guarantee across Controller restarts, no automatic retry of uncertain work, no reservation
-  restoration, no Worker drain/reconnect and no SQLite Audit writes.
+  restoration, and no Worker drain/reconnect in this stage. SQLite Audit persistence was added
+  later by Stage 4.6.6.
 - Single-Controller, one-serialized-SQLite-writer operation is still assumed; multi-controller
   synchronization and schema migrations beyond version 1 remain out of scope.
 
@@ -1587,8 +1588,9 @@ multi-Controller operation must not be advertised.
   registry does not prove physical GPU capacity is free.
 - There is no Worker drain confirmation/reconnection protocol, durable Worker
   deduplication, automatic interrupted-Task retry/redispatch, reservation
-  restoration, SQLite Audit integration, dashboard, scheduler redesign or new
-  Worker protocol field in this stage.
+  restoration, dashboard, scheduler redesign or new Worker protocol field in
+  this stage. SQLite Audit write integration was subsequently added by Stage
+  4.6.6.
 - The same-process `IdentityAuthenticator` nonce store survived application
   lifespan re-entry before Stage 4.6.5.4; that gap is now closed by a fresh
   challenge store per authorized startup. Complete Worker drain/reconnection
@@ -1719,8 +1721,8 @@ execution and not proof that remote computation has stopped.
 
 - No Worker drain confirmation protocol, automatic reconnection orchestration,
   durable Worker-side deduplication, automatic Task retry/redispatch, GPU
-  reservation recovery, SQLite Audit integration, dashboard or distributed
-  Controller support.
+  reservation recovery, dashboard or distributed Controller support. SQLite
+  Audit write integration was added by Stage 4.6.6.
 - No new Worker protocol fields or credentials and no schema migration.
 - Per-Worker recovery admission is intentionally conservative and manual for
   this stage; no permanent drain allowlist or cryptographic drain proof exists.
@@ -1972,8 +1974,8 @@ does not discover or terminate arbitrary Worker processes.
 - No automatic interrupted Task retry/resumption, Worker-side durable
   deduplication, Worker drain protocol, distributed exactly-once execution,
   persistent GPU reservations, hardware GPU isolation, permanent drain
-  allowlist, SQLite Audit integration, dashboard or distributed Controller
-  support.
+  allowlist, dashboard or distributed Controller support. SQLite audit
+  persistence was implemented by Stage 4.6.6.
 - Administrator drain confirmation is an operator attestation, not proof that
   remote computation stopped.
 - Confirmations are lifecycle-scoped; a later restart requires fresh isolation
@@ -2185,3 +2187,191 @@ confirmation is an operator attestation, not cryptographic proof.
 
 The Stage 4.6.5.6 suite uses the established crash-recovery subprocess matrix;
 it does not create a second recovery implementation in test code.
+
+## SQLite audit integration (Stage 4.6.6)
+
+Stage 4.6.6 integrates durable audit storage into the existing audit framework
+using the schema-v1 `audit_events` table. It does not create a second audit
+model, taxonomy, logger abstraction or database connection.
+
+### Storage architecture
+
+- `AuditEvent` remains the canonical server-generated event model.
+- `AuditLogger.write()` remains the only persistence contract used by security
+  event generation.
+- Non-persistent Controllers keep the existing `JSONLAuditLogger` behavior and
+  configuration.
+- Persistent Controllers created through `create_app()` without an explicitly
+  injected logger use `SQLiteAuditLogger` as the primary durable backend. It
+  holds the lifecycle-owned `SQLiteRepository`; no second database connection
+  or ownership guard is created.
+- An explicitly injected logger remains authoritative, including an explicit
+  JSONL logger. There is no mandatory dual write and no automatic JSONL-to-
+  SQLite historical import.
+- JSONL mirroring is not enabled automatically. If an operator injects JSONL in
+  a persistent deployment, that is a deliberate JSONL-only override rather than
+  a mirror. No cross-store atomicity is claimed.
+- SQLite audit writes are one short transaction per event, separate from the
+  business mutation transaction. Business-state and audit-event atomicity is
+  therefore **not** claimed.
+- The logger is inactive at `create_app()` time, activated only when the
+  lifespan publishes the complete service stack, and invalidated before the
+  repository closes on shutdown or failed startup. This prevents partially
+  initialized audit services from being writable and avoids stale active
+  repository-backed references.
+
+### Existing schema and repository API
+
+The existing `audit_events` v1 columns are used unchanged:
+
+```text
+event_id, timestamp, actor_id, actor_type, action, attempted_action,
+node_id, previous_status, new_status, previous_version, new_version,
+reason, outcome, error_code, request_id
+```
+
+Existing indexes cover `timestamp`, `action` and `node_id`. No schema migration
+was required. Actor/outcome filters may scan within the bounded result limit.
+
+Typed repository methods:
+
+- `save_audit_event(event)` — validates the canonical model, inserts one event
+  in its own transaction, is idempotent only for a byte-for-byte equivalent
+  duplicate event ID, and rejects conflicting duplicate IDs. It never uses
+  `INSERT OR REPLACE`, and there are no update/delete audit methods.
+- `get_audit_event(event_id)` — returns a detached event or `None`.
+- `list_audit_events(event_id=..., action=..., actor_type=...,
+  node_id=..., actor_id=..., outcome=..., after=..., before=...,
+  limit=100, offset=0)` — bounded, parameterized, deterministic
+  (`timestamp ASC, event_id ASC`) listing. The default limit is 100 and the
+  maximum is 1000.
+
+Repository exceptions are stable and generic; they do not expose SQL text,
+database paths, headers, tokens or event content. Corrupt persisted audit rows
+are rejected as invalid repository data. SQLite is not tamper-proof: a user
+with filesystem access can modify it, and no cryptographic audit chain is
+implemented.
+
+### Security event coverage
+
+Existing event names and semantics are preserved:
+
+- `trust.approve`, `trust.reject`, `trust.request_review`, `trust.revoke`
+- `auth.admin_success`, `auth.admin_failure`
+- `trust.version_conflict`, `trust.transition_failure`
+- Trust status/version transition fields remain populated by the existing Trust
+  route audit generation.
+
+Stage 4.6.5 management operations now generate events using a backward-
+compatible enum extension:
+
+- `recovery.drain_confirm`
+- `task.cancel`
+- `recovery.complete` (system summary)
+
+New stable error codes cover epoch mismatch, non-isolated Worker, conflicting
+active execution, inactive recovery admission, missing Task and Task
+cancellation conflict.
+
+`POST /api/v1/recovery/workers/{worker_id}/confirm-drained` records:
+
+- verified administrator identity and `auth.admin_success`;
+- target Worker in `node_id`;
+- success/failure outcome and stable error code;
+- request ID and the known administrative reason code;
+- no Trust-version fields, no epoch column, and no raw request body.
+
+`POST /api/v1/tasks/{task_id}/cancel` records the verified administrator,
+success/failure, stable error code, request ID and administrative reason. The
+v1 schema has no Task ID column; the Task identity is deliberately **not**
+encoded into `node_id`, Trust version fields or free text. This is a documented
+schema limitation. Task cancellation also uses the existing optimistic Task
+version and terminal transition rules.
+
+A persistent startup records one safe `recovery.complete` system event after the
+recovery transaction commits, services are published and the Runner task has
+started. It contains no recovery snapshot, Task history, counts, payloads or
+epoch (the v1 schema has no epoch column). Failure to write this best-effort
+summary does not roll back recovery or prevent service publication; it is
+logged without event content.
+
+### Authentication and authorization auditing
+
+The new management endpoints use an audited administrator dependency:
+
+- an unauthenticated request is still rejected with 401 and an anonymous
+  `auth.admin_failure` event is attempted;
+- a verified admin request writes `auth.admin_success` before the business
+  operation;
+- if that preflight audit write fails, the management operation does not run and
+  the response is fail-closed with `audit_unavailable`;
+- operation success/failure is a separate event sharing the same request ID;
+- audit failure after a committed management mutation does not roll back or
+  compensate the operation. It returns a safe
+  `audit_write_failed_after_commit` response, and the confirmation/cancellation
+  remains durable or lifecycle-scoped as applicable;
+- failure-audit write errors preserve the primary business error and do not
+  recursively generate more audit events.
+
+This preserves the existing Trust behavior: authentication/authorization
+preflight failures fail closed, while a committed Trust change whose outcome
+audit fails reports post-commit audit failure without restoring the old Trust
+version.
+
+### Sensitive information protection
+
+SQLite logging reuses the existing canonical validation and protected-value
+checks used by JSONL:
+
+- only canonical `AuditEvent` fields are accepted;
+- configured admin tokens, Worker secrets, LLM/API keys, HMAC material and
+  supplied sensitive values are rejected if found in the serialized event or
+  event/request UUID formatting;
+- events contain typed enum reason/error fields rather than arbitrary raw
+  exception text;
+- Task payloads, prompts, model outputs, Worker Result bodies, decrypted
+  TaskRecords, authentication headers, nonces and full recovery snapshots are
+  not audit fields;
+- targeted tests verify synthetic secret and payload markers are absent from
+  SQLite rows/raw database bytes, responses, JSONL behavior and diagnostic logs.
+
+Audit records remain readable by anyone with database access and are not
+automatically tamper-evident.
+
+### Lifecycle, restart and compatibility
+
+- The SQLite logger uses the existing lifecycle-owned repository. It does not
+  reopen recovery, rotate the Controller epoch, acquire ownership or construct
+  another execution stack.
+- Audit history is append-only and survives Controller restart. A new epoch can
+  append new events while prior rows remain unchanged.
+- Shutdown drains normal request handling before invalidating the logger and
+  closing the repository; no audit reference is left active over a closed
+  connection.
+- Failed startup closes the repository, invalidates the logger and leaves no
+  published task/Runner services; a later legitimate startup reactivates the
+  same logger and appends new events.
+- Non-persistent mode retains JSONL behavior and the existing JSONL test suite.
+- An explicitly injected JSONL logger in persistent mode remains JSONL-only;
+  historical JSONL files are never imported, deleted or overwritten.
+- No public audit-query API was added. Repository-level inspection is available
+  for internal tests and future Dashboard work. `/health` exposes no detailed
+  audit history.
+
+### Audit limitations
+
+- SQLite audit storage is durable application logging, not tamper-proof or
+  cryptographically chained storage.
+- Business-state and audit-event commits are separate; no atomicity across them
+  is claimed.
+- Task cancellation cannot store a structured Task ID in schema v1. Controller
+  recovery completion and drain confirmation cannot store the Controller epoch.
+- There is no audit retention, deletion, SIEM/Elasticsearch/Kafka export,
+  Dashboard query API, distributed logging or automatic historical JSONL
+  migration.
+- The supported deployment remains one Controller process and one serialized
+  SQLite writer.
+
+Focused coverage lives in `tests/test_persistence_audit.py`; the JSONL writer,
+model, Trust API, admin authentication, persistence and recovery suites remain
+adjacent coverage.

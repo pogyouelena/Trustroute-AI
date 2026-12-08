@@ -5,8 +5,18 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from backend.api.audit_dependencies import (
+    require_admin_audited,
+    write_admin_management_event,
+)
+from backend.audit.audit_models import (
+    AuditAction,
+    AuditErrorCode,
+    AuditOutcome,
+)
 from backend.security.admin_auth import require_admin
 from backend.services.recovery_admission import (
     RecoveryAdmissionActiveExecution,
@@ -168,22 +178,34 @@ def confirm_worker_drained(
         max_length=64,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
     ),
-    _admin_id: str = Depends(require_admin),
-) -> WorkerDrainConfirmationResponse:
+    _admin_id: str = Depends(require_admin_audited),
+) -> WorkerDrainConfirmationResponse | JSONResponse:
+    def record_failure(error_code: AuditErrorCode) -> None:
+        write_admin_management_event(
+            request,
+            action=AuditAction.RECOVERY_DRAIN_CONFIRM,
+            outcome=AuditOutcome.FAILURE,
+            node_id=worker_id,
+            error_code=error_code,
+        )
+
     registry = getattr(request.app.state, "node_registry", None)
     admission = getattr(request.app.state, "recovery_admission", None)
     attempts = getattr(request.app.state, "attempt_registry", None)
     if registry is None or admission is None or attempts is None:
+        record_failure(AuditErrorCode.INTERNAL_ERROR)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Recovery admission services are unavailable",
         )
     if not admission.active:
+        record_failure(AuditErrorCode.RECOVERY_ADMISSION_INACTIVE)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Recovery admission is not active",
         )
     if registry.get(worker_id, refresh_runtime=False) is None:
+        record_failure(AuditErrorCode.NODE_NOT_FOUND)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Worker not found",
@@ -198,29 +220,65 @@ def confirm_worker_drained(
             ),
         )
     except RecoveryAdmissionEpochMismatch:
+        record_failure(AuditErrorCode.RECOVERY_EPOCH_MISMATCH)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Recovery confirmation Controller epoch is stale",
         ) from None
     except RecoveryAdmissionActiveExecution:
+        record_failure(AuditErrorCode.RECOVERY_ACTIVE_EXECUTION)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Worker has conflicting active execution",
         ) from None
     except RecoveryAdmissionNotIsolated:
+        record_failure(AuditErrorCode.RECOVERY_NOT_ISOLATED)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Worker is not subject to recovery isolation",
         ) from None
     except RecoveryAdmissionInactive:
+        record_failure(AuditErrorCode.RECOVERY_ADMISSION_INACTIVE)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Recovery admission is not active",
+        ) from None
+    except Exception:
+        record_failure(AuditErrorCode.INTERNAL_ERROR)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Recovery confirmation failed",
         ) from None
 
     refresh = getattr(request.app.state, "refresh_recovery_status", None)
     if callable(refresh):
         refresh()
+
+    audited = write_admin_management_event(
+        request,
+        action=AuditAction.RECOVERY_DRAIN_CONFIRM,
+        outcome=AuditOutcome.SUCCESS,
+        node_id=worker_id,
+    )
+    if not audited:
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "detail": {
+                    "code": "audit_write_failed_after_commit",
+                    "message": (
+                        "Worker drain confirmation was recorded, but the "
+                        "audit outcome could not be confirmed"
+                    ),
+                    "worker_id": decision.worker_id,
+                    "controller_epoch": str(admission.controller_epoch),
+                    "admission_state": decision.state.value,
+                    "request_id": str(
+                        getattr(request.state, "audit_request_id", "")
+                    ),
+                },
+            },
+        )
 
     if decision.state is RecoveryAdmissionState.ELIGIBLE:
         message = (

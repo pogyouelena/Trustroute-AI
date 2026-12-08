@@ -18,8 +18,14 @@ from backend.api.routes_runtime import router as runtime_router
 from backend.api.routes_tasks import router as tasks_router
 from backend.api.routes_trust import router as trust_router
 from backend.api.routes_worker import router as worker_router
-from backend.audit.audit_logger import AuditLogger, AuditWriteError, JSONLAuditLogger
+from backend.audit.audit_logger import (
+    AuditLogger,
+    AuditWriteError,
+    JSONLAuditLogger,
+    SQLiteAuditLogger,
+)
 from backend.audit.audit_models import AuditActorID
+from backend.audit.audit_service import write_controller_recovery_complete
 from backend.core.config import (
     load_admin_credentials,
     load_database_url,
@@ -200,6 +206,7 @@ def _publish_runtime(app: FastAPI, runtime: _ControllerRuntime) -> None:
     runtime.dispatcher.set_status_observer(
         lambda: _refresh_recovery_status(app)
     )
+    _activate_audit_lifecycle(app)
     # Authentication becomes available only after all execution dependencies
     # are published in this same synchronous publication step.
     _enable_identity_lifecycle(app)
@@ -282,6 +289,32 @@ def _invalidate_identity_lifecycle(app: FastAPI) -> None:
     authenticator = getattr(app.state, "identity_authenticator", None)
     if authenticator is not None and hasattr(authenticator, "invalidate"):
         authenticator.invalidate()
+
+
+def _activate_audit_lifecycle(app: FastAPI) -> None:
+    logger = getattr(app.state, "audit_logger", None)
+    activate = getattr(logger, "activate", None)
+    if callable(activate):
+        activate()
+
+
+def _invalidate_audit_lifecycle(app: FastAPI) -> None:
+    logger = getattr(app.state, "audit_logger", None)
+    invalidate = getattr(logger, "invalidate", None)
+    if callable(invalidate):
+        invalidate()
+
+
+def _record_recovery_complete(
+    app: FastAPI,
+    runtime: _ControllerRuntime,
+) -> None:
+    """Best-effort system audit summary after durable recovery publication."""
+    if runtime.repository is None or runtime.snapshot is None:
+        return
+    write_controller_recovery_complete(
+        getattr(app.state, "audit_logger", None)
+    )
 
 
 def _startup_sync(
@@ -408,6 +441,7 @@ def _startup_sync(
     except BaseException:
         _remove_execution_state(app)
         _invalidate_identity_lifecycle(app)
+        _invalidate_audit_lifecycle(app)
         _safe_close_repository(repository)
         _safe_release_ownership(ownership)
         with lock:
@@ -471,6 +505,7 @@ def _shutdown_sync(app: FastAPI, runtime: _ControllerRuntime) -> None:
         app.state._execution_lifespan_state = _LIFESPAN_STOPPING
     try:
         _invalidate_identity_lifecycle(app)
+        _invalidate_audit_lifecycle(app)
         if runtime.recovery_admission is not None:
             runtime.recovery_admission.invalidate()
         runtime.dispatcher.set_status_observer(None)
@@ -507,6 +542,7 @@ async def _execution_lifespan(
                 # that the application finished starting. Later failures are
                 # handled by the task group and teardown.
                 await anyio.sleep(0)
+            _record_recovery_complete(app, runtime)
             try:
                 yield
             finally:
@@ -621,12 +657,23 @@ def create_app(
         if admin_credentials is not None:
             protected_values.append(admin_credentials.token)
         try:
-            audit_logger = JSONLAuditLogger(sensitive_values=protected_values)
+            if active_repository is not None:
+                audit_logger = SQLiteAuditLogger(
+                    active_repository,
+                    sensitive_values=protected_values,
+                )
+            else:
+                audit_logger = JSONLAuditLogger(
+                    sensitive_values=protected_values,
+                )
         except AuditWriteError:
             logging.getLogger(__name__).error(
-                "Trust audit writer configuration failed"
+                "Security audit writer configuration failed"
             )
     app.state.audit_logger = audit_logger
+    # Repository-backed audit may only become writable when the lifespan
+    # publishes the complete service stack. JSONL has no activation hook.
+    _invalidate_audit_lifecycle(app)
 
     @app.get("/")
     def root():

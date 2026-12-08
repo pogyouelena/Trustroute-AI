@@ -34,6 +34,9 @@ class AuditAction(str, Enum):
     ADMIN_FAILURE = "auth.admin_failure"
     TRUST_VERSION_CONFLICT = "trust.version_conflict"
     TRUST_TRANSITION_FAILURE = "trust.transition_failure"
+    RECOVERY_DRAIN_CONFIRM = "recovery.drain_confirm"
+    RECOVERY_COMPLETE = "recovery.complete"
+    TASK_CANCEL = "task.cancel"
 
 
 class AuditOutcome(str, Enum):
@@ -58,6 +61,12 @@ class AuditErrorCode(str, Enum):
     INVALID_TRUST_TRANSITION = "invalid_trust_transition"
     INVALID_TRUST_CONFIGURATION = "invalid_trust_configuration"
     INTERNAL_ERROR = "internal_error"
+    RECOVERY_EPOCH_MISMATCH = "recovery_epoch_mismatch"
+    RECOVERY_NOT_ISOLATED = "recovery_not_isolated"
+    RECOVERY_ACTIVE_EXECUTION = "recovery_active_execution"
+    RECOVERY_ADMISSION_INACTIVE = "recovery_admission_inactive"
+    TASK_NOT_FOUND = "task_not_found"
+    TASK_CANCELLATION_CONFLICT = "task_cancellation_conflict"
 
 
 AuditActorID = Annotated[
@@ -131,7 +140,31 @@ class AuditEvent(BaseModel):
                 raise ValueError("Admin authentication failure requires an anonymous actor")
         elif anonymous:
             raise ValueError("Trust events require an identified actor")
-        elif not failed and self.action is not AuditAction.TRUST_LIST and self.node_id is None:
+        elif self.action in {
+            AuditAction.RECOVERY_DRAIN_CONFIRM,
+            AuditAction.TASK_CANCEL,
+        } and self.actor_type is not AuditActorType.ADMIN:
+            raise ValueError("Administrative management events require an admin actor")
+        elif (
+            self.action is AuditAction.RECOVERY_DRAIN_CONFIRM
+            and not failed
+            and self.node_id is None
+        ):
+            raise ValueError("Successful drain confirmation requires node_id")
+        elif self.action is AuditAction.RECOVERY_COMPLETE:
+            if self.actor_type is not AuditActorType.SYSTEM or failed:
+                raise ValueError(
+                    "Controller recovery completion requires a successful system actor"
+                )
+        elif (
+            not failed
+            and self.action not in {
+                AuditAction.TRUST_LIST,
+                AuditAction.TASK_CANCEL,
+                AuditAction.RECOVERY_COMPLETE,
+            }
+            and self.node_id is None
+        ):
             raise ValueError("Successful node-specific trust events require node_id")
 
         if self.action in (

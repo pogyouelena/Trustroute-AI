@@ -19,11 +19,21 @@ from fastapi import (
     status,
 )
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from backend.api.audit_dependencies import (
+    require_admin_audited,
+    write_admin_management_event,
+)
 from backend.api.dependencies import (
     get_execution_dispatcher,
     get_task_service,
+)
+from backend.audit.audit_models import (
+    AuditAction,
+    AuditErrorCode,
+    AuditOutcome,
 )
 from backend.models.task import TaskRequest, TaskStatus, TaskType
 from backend.models.task_api import (
@@ -287,28 +297,71 @@ def get_task(
     },
 )
 def cancel_task(
+    request: Request,
     task_id: Annotated[str, Path(min_length=1, max_length=128)],
     payload: TaskCancelRequest,
     response: Response,
     dispatcher: Annotated[
         ExecutionDispatcher, Depends(get_execution_dispatcher)
     ],
-    _admin_id: Annotated[str, Depends(require_admin)],
-) -> TaskStatusResponse:
+    _admin_id: Annotated[str, Depends(require_admin_audited)],
+) -> TaskStatusResponse | JSONResponse:
     """Cancel a Task (including a blocked recovered queue head) by admin."""
+
+    def record_failure(error_code: AuditErrorCode) -> None:
+        write_admin_management_event(
+            request,
+            action=AuditAction.TASK_CANCEL,
+            outcome=AuditOutcome.FAILURE,
+            error_code=error_code,
+        )
 
     try:
         record = dispatcher.cancel(task_id, payload.expected_version)
     except TaskNotFound:
+        record_failure(AuditErrorCode.TASK_NOT_FOUND)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task not found",
         ) from None
     except (TaskVersionConflict, InvalidTaskTransition, AttemptConflict):
+        record_failure(AuditErrorCode.TASK_CANCELLATION_CONFLICT)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Task cancellation conflicts with current state",
         ) from None
+    except Exception:
+        record_failure(AuditErrorCode.INTERNAL_ERROR)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Task cancellation failed",
+        ) from None
+
+    audited = write_admin_management_event(
+        request,
+        action=AuditAction.TASK_CANCEL,
+        outcome=AuditOutcome.SUCCESS,
+    )
+    if not audited:
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            headers=_NO_STORE,
+            content={
+                "detail": {
+                    "code": "audit_write_failed_after_commit",
+                    "message": (
+                        "Task cancellation was applied, but the audit outcome "
+                        "could not be confirmed"
+                    ),
+                    "task_id": record.task_id,
+                    "task_status": record.status.value,
+                    "task_version": record.task_version,
+                    "request_id": str(
+                        getattr(request.state, "audit_request_id", "")
+                    ),
+                },
+            },
+        )
 
     response.headers.update(_NO_STORE)
     return TaskStatusResponse.from_record(record)

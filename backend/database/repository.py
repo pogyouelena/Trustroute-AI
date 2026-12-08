@@ -1,7 +1,8 @@
 """Typed SQLite repository foundation for TrustRoute AI.
 
-Stage 4.6.2 adds Node, Trust, and Runtime persistence. Task, Attempt, Receipt,
-and Audit persistence are intentionally out of scope.
+Stage 4.6.2 adds Node, Trust, and Runtime persistence. Later stages add Task,
+Attempt, Receipt and append-only security Audit persistence. Audit rows use the
+canonical ``AuditEvent`` model and the existing schema-v1 ``audit_events`` table.
 
 The repository never accepts or stores Worker secrets, HMAC material, API
 keys, or administrator tokens. It serializes only the canonical Pydantic
@@ -19,6 +20,12 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from backend.core.config import load_database_url
+from backend.audit.audit_models import (
+    AuditAction,
+    AuditActorType,
+    AuditEvent,
+    AuditOutcome,
+)
 from backend.database.db import (
     SCHEMA_VERSION,
     Database,
@@ -214,6 +221,16 @@ class RepositoryResultConflict(RepositoryError):
     """A different digest has already been accepted for this attempt."""
 
 
+class RepositoryAuditEventConflict(RepositoryError):
+    """An audit event ID already exists with different durable content."""
+
+    def __init__(self, event_id: UUID):
+        super().__init__(
+            "Persisted audit event conflicts with an existing event"
+        )
+        self.event_id = event_id
+
+
 @dataclass(frozen=True, slots=True)
 class PersistedControllerState:
     id: int
@@ -405,6 +422,19 @@ def _validate_model_instance(value: object, expected_type, label: str):
     if not isinstance(value, expected_type):
         raise RepositoryDataError(f"Invalid {label} model")
     return value
+
+
+_AUDIT_EVENT_COLUMNS = (
+    "event_id, timestamp, actor_id, actor_type, action, attempted_action, "
+    "node_id, previous_status, new_status, previous_version, new_version, "
+    "reason, outcome, error_code, request_id"
+)
+_AUDIT_EVENT_SELECT = f"SELECT {_AUDIT_EVENT_COLUMNS} FROM audit_events"
+_AUDIT_EVENT_INSERT = (
+    "INSERT INTO audit_events ("
+    + _AUDIT_EVENT_COLUMNS
+    + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
 
 
 class SQLiteRepository:
@@ -2559,9 +2589,250 @@ class SQLiteRepository:
 
         return attempt.model_copy(deep=True)
 
+    # =========================================
+    # Typed append-only security audit persistence (Stage 4.6.6)
+    # =========================================
+
+    def save_audit_event(self, event: object) -> AuditEvent:
+        """Append one validated AuditEvent or return an identical duplicate.
+
+        Event IDs are immutable. Reusing an event ID with different content
+        raises ``RepositoryAuditEventConflict``; existing rows are never
+        overwritten or deleted.
+        """
+
+        try:
+            validated = AuditEvent.model_validate(event)
+        except (ValueError, TypeError):
+            raise RepositoryDataError("Invalid audit event") from None
+
+        try:
+            with self.transaction():
+                row = self.fetchone(
+                    f"{_AUDIT_EVENT_SELECT} WHERE event_id = ?",
+                    (str(validated.event_id),),
+                )
+                if row is not None:
+                    existing = self._audit_event_from_row(row)
+                    if existing != validated:
+                        raise RepositoryAuditEventConflict(
+                            validated.event_id
+                        )
+                    return existing
+
+                try:
+                    self._insert_audit_event_row(validated)
+                except sqlite3.IntegrityError:
+                    row = self.fetchone(
+                        f"{_AUDIT_EVENT_SELECT} WHERE event_id = ?",
+                        (str(validated.event_id),),
+                    )
+                    if row is None:
+                        raise RepositoryError(
+                            "Unable to persist audit event"
+                        ) from None
+                    existing = self._audit_event_from_row(row)
+                    if existing != validated:
+                        raise RepositoryAuditEventConflict(
+                            validated.event_id
+                        ) from None
+                    return existing
+        except RepositoryError:
+            raise
+        except sqlite3.Error:
+            raise RepositoryError("Unable to persist audit event") from None
+
+        return validated.model_copy(deep=True)
+
+    def get_audit_event(self, event_id: UUID) -> AuditEvent | None:
+        """Read one immutable audit event by ID."""
+        if isinstance(event_id, str):
+            try:
+                event_id = UUID(event_id)
+            except ValueError:
+                raise RepositoryDataError("Invalid audit event ID") from None
+        if not isinstance(event_id, UUID):
+            raise RepositoryDataError("Invalid audit event ID")
+
+        try:
+            row = self.fetchone(
+                f"{_AUDIT_EVENT_SELECT} WHERE event_id = ?",
+                (str(event_id),),
+            )
+        except sqlite3.Error:
+            raise RepositoryError("Unable to read audit event") from None
+        if row is None:
+            return None
+        return self._audit_event_from_row(row)
+
+    def list_audit_events(
+        self,
+        *,
+        event_id: UUID | str | None = None,
+        action: AuditAction | str | None = None,
+        actor_type: AuditActorType | str | None = None,
+        node_id: str | None = None,
+        actor_id: str | None = None,
+        outcome: AuditOutcome | str | None = None,
+        after: datetime | None = None,
+        before: datetime | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[AuditEvent]:
+        """Return a bounded, deterministic audit history snapshot.
+
+        Results are ordered by timestamp ascending and event ID ascending.
+        Exact filters cover event ID, action, actor type, node, actor and
+        outcome; ``after``/``before`` form an inclusive time range.
+        """
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise RepositoryDataError("Audit event limit must be between 1 and 1000")
+        if type(offset) is not int or offset < 0:
+            raise RepositoryDataError("Audit event offset must be non-negative")
+
+        clauses: list[str] = []
+        parameters: list[object] = []
+
+        if event_id is not None:
+            if isinstance(event_id, str):
+                try:
+                    event_id_value = UUID(event_id)
+                except ValueError:
+                    raise RepositoryDataError(
+                        "Invalid audit event ID filter"
+                    ) from None
+            elif isinstance(event_id, UUID):
+                event_id_value = event_id
+            else:
+                raise RepositoryDataError("Invalid audit event ID filter")
+            clauses.append("event_id = ?")
+            parameters.append(str(event_id_value))
+
+        if action is not None:
+            try:
+                action_clause = AuditAction(action)
+            except (ValueError, TypeError):
+                raise RepositoryDataError("Invalid audit action filter") from None
+            clauses.append("action = ?")
+            parameters.append(action_clause.value)
+
+        if actor_type is not None:
+            try:
+                actor_type_clause = AuditActorType(actor_type)
+            except (ValueError, TypeError):
+                raise RepositoryDataError(
+                    "Invalid audit actor type filter"
+                ) from None
+            clauses.append("actor_type = ?")
+            parameters.append(actor_type_clause.value)
+
+        if outcome is not None:
+            try:
+                outcome_clause = AuditOutcome(outcome)
+            except (ValueError, TypeError):
+                raise RepositoryDataError("Invalid audit outcome filter") from None
+            clauses.append("outcome = ?")
+            parameters.append(outcome_clause.value)
+
+        for label, value in (("node_id", node_id), ("actor_id", actor_id)):
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise RepositoryDataError(f"Invalid audit {label} filter")
+            clauses.append(f"{label} = ?")
+            parameters.append(value)
+
+        timestamp_start = self._audit_time_filter(after, "after")
+        timestamp_end = self._audit_time_filter(before, "before")
+        if (
+            timestamp_start is not None
+            and timestamp_end is not None
+            and timestamp_start > timestamp_end
+        ):
+            raise RepositoryDataError("Invalid audit time range")
+        if timestamp_start is not None:
+            clauses.append("timestamp >= ?")
+            parameters.append(timestamp_start)
+        if timestamp_end is not None:
+            clauses.append("timestamp <= ?")
+            parameters.append(timestamp_end)
+
+        sql = _AUDIT_EVENT_SELECT
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY timestamp ASC, event_id ASC LIMIT ? OFFSET ?"
+        parameters.extend((limit, offset))
+
+        try:
+            rows = self.fetchall(sql, parameters)
+        except sqlite3.Error:
+            raise RepositoryError("Unable to read audit events") from None
+        return [self._audit_event_from_row(row) for row in rows]
+
+    @staticmethod
+    def _audit_time_filter(
+        value: datetime | None, label: str,
+    ) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, datetime) or value.utcoffset() is None:
+            raise RepositoryDataError(f"Invalid audit {label} time")
+        return _utc_timestamp(value)
+
+    def _insert_audit_event_row(self, event: AuditEvent) -> None:
+        self.execute(
+            _AUDIT_EVENT_INSERT,
+            (
+                str(event.event_id),
+                _utc_timestamp(event.timestamp),
+                event.actor_id,
+                event.actor_type.value,
+                event.action.value,
+                event.attempted_action.value
+                if event.attempted_action is not None else None,
+                event.node_id,
+                event.previous_status.value
+                if event.previous_status is not None else None,
+                event.new_status.value
+                if event.new_status is not None else None,
+                event.previous_version,
+                event.new_version,
+                event.reason.value if event.reason is not None else None,
+                event.outcome.value,
+                event.error_code.value
+                if event.error_code is not None else None,
+                str(event.request_id)
+                if event.request_id is not None else None,
+            ),
+        )
+
+    @staticmethod
+    def _audit_event_from_row(row) -> AuditEvent:
+        try:
+            return AuditEvent.model_validate({
+                "event_id": row[0],
+                "timestamp": row[1],
+                "actor_id": row[2],
+                "actor_type": row[3],
+                "action": row[4],
+                "attempted_action": row[5],
+                "node_id": row[6],
+                "previous_status": row[7],
+                "new_status": row[8],
+                "previous_version": row[9],
+                "new_version": row[10],
+                "reason": row[11],
+                "outcome": row[12],
+                "error_code": row[13],
+                "request_id": row[14],
+            })
+        except (ValueError, TypeError):
+            raise RepositoryDataError(
+                "Persisted audit event is invalid"
+            ) from None
+
     def _task_from_row(self, row) -> TaskRecord:
         cipher = self._require_task_cipher()
-
         (
             task_id,
             request_json,
