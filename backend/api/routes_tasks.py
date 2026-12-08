@@ -36,6 +36,7 @@ from backend.models.task_api import (
     TaskSubmitRequest,
 )
 from backend.security.admin_auth import require_admin
+from backend.security.classifier import ClassificationLimitExceeded
 from backend.services.execution import ExecutionDispatcher
 from backend.tasks.registry import TaskNotFound
 from backend.tasks.service import TaskService
@@ -199,9 +200,22 @@ async def submit_task(
         ) from None
 
     task_request = _build_task_request(submission)
-    record = await run_in_threadpool(
-        task_service.submit_task, task_request,
-    )
+
+    try:
+        record = await run_in_threadpool(
+            task_service.submit_task, task_request,
+        )
+    except ClassificationLimitExceeded:
+        # Fail closed: the payload could not be fully inspected for
+        # classification, so no task is created. The response contains only
+        # a stable code and never echoes payload content.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": ClassificationLimitExceeded.reason_code,
+                "message": "Task data could not be fully classified",
+            },
+        ) from None
 
     response.headers.update(_NO_STORE)
     return TaskStatusResponse.from_record(record)

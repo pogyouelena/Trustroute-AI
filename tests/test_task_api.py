@@ -367,3 +367,78 @@ def test_attempt_and_result_views_after_execution(client, app):
 
     final_status = client.get(f"{TASKS}/{task_id}", headers=AUTH).json()
     assert final_status["status"] == TaskStatus.COMPLETED.value
+
+
+# ======================================
+# Data classification contract
+# ======================================
+
+
+def test_submission_preserves_declared_data_class(client):
+    response = submit(client, {
+        "task_type": TaskType.CLASSIFICATION.value,
+        "payload": CLASSIFICATION_PAYLOAD,
+        "data_class": "confidential",
+    })
+
+    assert response.status_code == 201
+    assert response.json()["data_class"] == "confidential"
+
+    task_id = response.json()["task_id"]
+    status_response = client.get(f"{TASKS}/{task_id}", headers=AUTH)
+    assert status_response.json()["data_class"] == "confidential"
+
+
+def test_submission_rejects_unknown_data_class_without_downgrading(client):
+    response = submit(client, {
+        "task_type": TaskType.CLASSIFICATION.value,
+        "payload": CLASSIFICATION_PAYLOAD,
+        "data_class": "top-secret",
+    })
+
+    assert response.status_code == 422
+    assert "top-secret" not in response.text
+
+
+def test_structured_sensitive_metadata_raises_the_data_classification(client):
+    response = submit(client, {
+        "task_type": TaskType.CLASSIFICATION.value,
+        "payload": {
+            **CLASSIFICATION_PAYLOAD,
+            "password": "sensitive-value-not-to-be-echoed",
+        },
+        "data_class": "public",
+    })
+
+    assert response.status_code == 201
+    assert response.json()["data_class"] == "restricted"
+    assert "sensitive-value-not-to-be-echoed" not in response.text
+
+    task_id = response.json()["task_id"]
+    status_response = client.get(f"{TASKS}/{task_id}", headers=AUTH)
+    assert status_response.json()["data_class"] == "restricted"
+    assert "sensitive-value-not-to-be-echoed" not in status_response.text
+
+
+def test_submission_rejects_payload_beyond_classification_scan_limits(client):
+    from backend.security.classifier import MAX_SCAN_DEPTH
+
+    marker = "private-classification-limit-marker"
+    payload = {"password": marker}
+    for _ in range(MAX_SCAN_DEPTH + 1):
+        payload = {"nested": payload}
+
+    response = submit(client, {
+        "task_type": TaskType.CLASSIFICATION.value,
+        "payload": payload,
+    })
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["detail"]["code"] == "classification_scan_limit_exceeded"
+    assert marker not in response.text
+    assert "password" not in response.text
+
+    # No task record was created and no scheduling/dispatch work was triggered.
+    assert client.app.state.task_service.list_tasks() == []
+    assert client.app.state.execution_dispatcher.schedule_next() is None

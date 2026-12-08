@@ -27,6 +27,38 @@ class DataClassification(str, Enum):
     RESTRICTED = "restricted"
 
 
+DATA_CLASS_LEVELS: tuple[DataClassification, ...] = (
+    DataClassification.PUBLIC,
+    DataClassification.INTERNAL,
+    DataClassification.CONFIDENTIAL,
+    DataClassification.RESTRICTED,
+)
+
+
+def data_class_rank(value: DataClassification) -> int:
+    """Return the canonical sensitivity rank (PUBLIC=0 .. RESTRICTED=3)."""
+
+    if type(value) is not DataClassification:
+        raise ValueError("Unknown data classification")
+
+    return DATA_CLASS_LEVELS.index(value)
+
+
+def most_restrictive_data_class(
+    *values: DataClassification,
+) -> DataClassification:
+    """Return the most restrictive of the supplied classifications."""
+
+    if not values:
+        return DataClassification.PUBLIC
+
+    for value in values:
+        if type(value) is not DataClassification:
+            raise ValueError("Unknown data classification")
+
+    return max(values, key=data_class_rank)
+
+
 class NodeTrust(BaseModel):
     """Security and trust information of a compute node."""
 

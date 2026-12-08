@@ -461,7 +461,9 @@ def _too_deep_payload():
     private_value = _WIRE_MARKER
     for _ in range(40):
         private_value = [private_value]
-    return {"secret": private_value}
+    # Neutral field name: this fixture tests wire-depth rejection, and the
+    # Stage 4.3 classifier would otherwise raise a "secret" field to RESTRICTED.
+    return {"nested": private_value}
 
 
 @pytest.mark.parametrize(
@@ -486,24 +488,53 @@ def test_start_wire_preserves_valid_json_payload(client, make_start_offer, start
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "bypass_classification"),
     [
-        pytest.param({"private": _WIRE_MARKER, "object": object()}, id="unsupported-object"),
-        pytest.param({"private": _WIRE_MARKER, "tuple": (1, 2)}, id="tuple-must-not-be-coerced"),
-        pytest.param({"private": _WIRE_MARKER, 1: True}, id="non-string-object-key"),
-        pytest.param({"private": _WIRE_MARKER, "invalid": float("nan")}, id="nan"),
-        pytest.param({"private": _WIRE_MARKER, "invalid": float("inf")}, id="infinity"),
-        pytest.param({"private": _WIRE_MARKER, "text": "\ud800"}, id="unpaired-surrogate"),
-        pytest.param(_too_deep_payload(), id="excessive-depth"),
+        pytest.param(
+            {"private": _WIRE_MARKER, "object": object()},
+            False, id="unsupported-object",
+        ),
+        pytest.param(
+            {"private": _WIRE_MARKER, "tuple": (1, 2)},
+            False, id="tuple-must-not-be-coerced",
+        ),
+        pytest.param(
+            {"private": _WIRE_MARKER, 1: True},
+            False, id="non-string-object-key",
+        ),
+        pytest.param(
+            {"private": _WIRE_MARKER, "invalid": float("nan")},
+            False, id="nan",
+        ),
+        pytest.param(
+            {"private": _WIRE_MARKER, "invalid": float("inf")},
+            False, id="infinity",
+        ),
+        pytest.param(
+            {"private": _WIRE_MARKER, "text": "\ud800"},
+            False, id="unpaired-surrogate",
+        ),
+        pytest.param(_too_deep_payload(), True, id="excessive-depth"),
         pytest.param(
             {"private": _WIRE_MARKER, "text": "🚀" * (1024 * 1024 // 4 + 1)},
-            id="serialized-utf8-size",
+            False, id="serialized-utf8-size",
         ),
     ],
 )
 def test_start_wire_failure_cannot_publish_running_or_leak_payload(
     app, client, make_start_offer, start_proof, payload,
+    bypass_classification, monkeypatch,
 ):
+    if bypass_classification:
+        # This case tests the wire depth defense, not classification. The
+        # fail-closed classifier would reject this internal deep payload at
+        # TaskService submission, so bypass it only here to keep the wire
+        # encoding defense covered. External submissions cannot use this path.
+        monkeypatch.setattr(
+            "backend.tasks.service.classify_task_data",
+            lambda payload, declared: SimpleNamespace(data_class=declared),
+        )
+
     offer = make_start_offer(payload=payload)
     dispatcher = app.state.execution_dispatcher
     before = dispatcher.get_execution_snapshot(offer.task_id)

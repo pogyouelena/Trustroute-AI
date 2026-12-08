@@ -5,7 +5,7 @@ from collections.abc import Iterable
 
 from backend.models.node import ComputeNode
 from backend.models.task import TaskRequest
-from backend.models.trust_state import TrustStatus
+from backend.security.policy import can_access_data
 
 
 @dataclass(frozen=True)
@@ -43,53 +43,23 @@ def evaluate_trust_eligibility(
     """
     Determine whether a node is authorized to execute a task.
 
-    This function does not modify the node, task, or registry.
+    Trust state and data authorization are evaluated by the shared policy
+    module. This function does not modify the node, task, or registry.
     """
 
-    trust = node.trust
-
-    def deny(reason_code: str) -> TrustDecision:
-        return TrustDecision(
-            node_id=node.identity.node_id,
-            eligible=False,
-            reason_code=reason_code,
-            trust_version=trust.version,
-        )
-
-    # 1. Check trust status.
-    if trust.status != TrustStatus.TRUSTED:
-        return deny("trust_status_not_trusted")
-
-    # 2. Check whether an expiration time exists.
-    if trust.expires_at is None:
-        return deny("trust_expiration_missing")
-
-    # 3. Validate current time.
     current_time = now if now is not None else datetime.now(timezone.utc)
-    current_utc = _to_utc(current_time)
 
-    if current_utc is None:
-        raise ValueError("now must be timezone-aware")
+    decision = can_access_data(
+        node.trust,
+        task.data_class,
+        now=current_time,
+    )
 
-    # 4. Validate expiration timestamp.
-    expiry_utc = _to_utc(trust.expires_at)
-
-    if expiry_utc is None:
-        return deny("trust_expiration_invalid")
-
-    if expiry_utc <= current_utc:
-        return deny("trust_expired")
-
-    # 5. Check data classification authorization.
-    if task.data_class not in trust.allowed_data_classes:
-        return deny("data_class_not_authorized")
-
-    # 6. All trust requirements passed.
     return TrustDecision(
         node_id=node.identity.node_id,
-        eligible=True,
-        reason_code="eligible",
-        trust_version=trust.version,
+        eligible=decision.allowed,
+        reason_code="eligible" if decision.allowed else decision.reason.value,
+        trust_version=node.trust.version,
     )
 
 

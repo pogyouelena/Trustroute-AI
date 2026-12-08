@@ -2,6 +2,7 @@ from threading import RLock
 
 from backend.models.task import TaskRequest, TaskStatus
 from backend.models.task_record import TaskRecord
+from backend.security.classifier import classify_task_data
 from backend.tasks.registry import TaskNotFound, TaskRegistry, TaskVersionConflict
 from backend.tasks.state_machine import InvalidTaskTransition
 from backend.tasks.task_queue import TaskQueue
@@ -20,7 +21,27 @@ class TaskService:
         self._lock = RLock()
 
     def submit_task(self, request: TaskRequest) -> TaskRecord:
-        """Queue and register a new task, rolling back its entry if creation fails."""
+        """Queue and register a new task, rolling back its entry if creation fails.
+
+        The persisted data classification is the most restrictive of the
+        caller's declared class and the structured-metadata classification.
+        A declared lower class can never silently downgrade a payload whose
+        field names indicate higher sensitivity.
+
+        If the classifier cannot scan the payload completely, it raises
+        ``ClassificationLimitExceeded``; the task is rejected before any
+        TaskRecord is created, enqueued, or registered, and no dispatcher or
+        scheduler work is triggered.
+        """
+        classification = classify_task_data(
+            request.payload,
+            request.data_class,
+        )
+        if classification.data_class is not request.data_class:
+            request = request.model_copy(
+                update={"data_class": classification.data_class}
+            )
+
         record = TaskRecord(request=request.model_copy(deep=True), status=TaskStatus.QUEUED)
         with self._lock:
             entry = self._queue.enqueue(record.task_id, record.request.priority)

@@ -715,3 +715,126 @@ Export the real `TRUSTROUTE_LLM_*` variables before running to include the third
 | Port already in use | Start uvicorn on another port and update `WORKER_CONTROLLER_URL` in every Worker identity file |
 
 Remaining MVP limitations: in-memory task state only (no database), no public end-user submission portal/dashboard, no task cancellation API, Cloud LLM requests are single-shot (no retries/streaming/tools), and a Worker identity change requires a Controller restart because registered identities are fixed for the Controller process lifetime. Other production GPU/CUDA providers and LLM agent/tool features remain outside this stage. The Worker continues to require HTTPS for remote Controllers.
+
+## Data classification and data permissions (Stage 4.3)
+
+Task data sensitivity and Worker data authorization are separate responsibilities:
+
+- **Classification** determines the sensitivity level of a task's data.
+- **Authorization** determines which levels a trusted Worker may access (`NodeTrust.allowed_data_classes`).
+- Runtime availability can neither grant nor revoke data authorization, and a permission check never modifies Trust or Runtime state.
+
+### Four classification levels
+
+The canonical enum is `DataClassification` in `backend/models/trust_state.py`, already used by `TaskRequest.data_class` and `NodeTrust.allowed_data_classes`. API values are lowercase and unknown values are rejected:
+
+| Level | API value | Meaning |
+|---|---|---|
+| PUBLIC | `public` | Shareable with any approved Worker; default for a submission without `data_class` |
+| INTERNAL | `internal` | Organization-internal data; still requires explicit Worker authorization |
+| CONFIDENTIAL | `confidential` | Sensitive business or personal data |
+| RESTRICTED | `restricted` | Highest sensitivity (credentials, high-impact PII, regulated data) |
+
+There is no implicit inheritance: a Worker authorized for `restricted` is **not** automatically authorized for `confidential`, `internal`, or `public`; every level must be listed explicitly in `allowed_data_classes`. Unknown classifications are rejected with 422 by the Task API, by Trust approval, and by the underlying models; they are never silently converted to `public`. Classification is persisted on the task and returned by the status/result APIs.
+
+### Deterministic task classifier
+
+`backend/security/classifier.py` applies transparent, reproducible rules when a task is created (`TaskService.submit_task`):
+
+```text
+effective_data_class = max(declared_data_class, structured_metadata_class)
+```
+
+- Only **structured field names** are inspected (JSON object keys, recursively, bounded to depth 8 and 10,000 visited containers). Field values, free text, model outputs, and external services are never inspected.
+- **Scanning is fail-closed.** A classification is produced only after the payload has been scanned completely within both limits:
+  - maximum container depth: **8** (the payload root is depth 0);
+  - maximum visited containers: **10,000**.
+  - Exceeding either limit (or encountering a non-empty container below the depth limit) raises `ClassificationLimitExceeded`: the task submission is rejected with HTTP 422 and stable code `classification_scan_limit_exceeded`. No TaskRecord is created, no task is enqueued/registered, and no scheduler/dispatcher work is triggered.
+  - A sensitive field found earlier in the scan never produces a partial result: if a later boundary is exceeded, classification is still refused. Empty containers beyond the depth limit contain nothing to scan and are safely skipped, so empty objects/lists do not falsely trigger rejection.
+  - The error message and API response contain only the fixed limit/reason code, never payload values, field values, credentials, or the payload itself.
+- Field-name rules raise the minimum classification:
+  - `restricted`: `password`, `passwd`, `passphrase`, `secret`, `ssn`, `api_key`/`apiKey`, `access_token`, `private_key`, `credit_card`, `cvv`, `bank_account`, `medical_record`, and similar credential/high-impact PII names.
+  - `confidential`: `email`, `phone`, `mobile`, `address`, `date_of_birth`, `user_id`, `customer_id`, and similar personal/contact identifiers.
+  - `internal`: `internal`, `proprietary`, `payroll`, `invoice`, `contract`, `budget`, and similar organizational names.
+- A declared higher class is preserved; a declared lower class can never downgrade a match. Example: declaring `public` for a payload containing a `password` field stores the task as `restricted`.
+- Classification results expose only the resulting level and matched **field paths** (for example `records[0].contact.email`); payload values are never included. `ClassificationResult.metadata_only` is always `true`.
+- **Limitation:** this is a field-name heuristic, not a content inspection. A payload whose field name is harmless but whose value contains secrets (for example `{"text": "password=hunter2"}`) remains `public`. Rules are deterministic and conservative; review them for your own data model before relying on them for compliance.
+
+Example: a public-classified classification task with a sensitive structured field:
+
+```powershell
+$body = @{
+  task_type = "classification"
+  data_class = "public"
+  payload = @{ schema_version = 1; text = "hello"; password = "sensitive" }
+} | ConvertTo-Json -Depth 6
+# The stored task reports data_class = "restricted"; the field value is never echoed.
+```
+
+### NodeTrust data authorization
+
+`NodeTrust.allowed_data_classes` (existing field) lists the exact authorized levels. The existing approval/version workflow (`POST /api/trust/nodes/{node_id}/approve`) validates the list:
+
+- At least one valid `DataClassification` value is required; unknown values are rejected.
+- Duplicates are removed; values are stored as their lowercase enum values.
+- Trust version increments on approval/revocation and is preserved in scheduling decisions and execution grants.
+- Pending, untrusted, revoked, expired, or missing-expiry trust denies access. Approving a node never grants all four levels implicitly.
+
+Example approval authorizing public and internal data only:
+
+```powershell
+$approval = @{
+  expected_version = 0
+  allowed_data_classes = @("public", "internal")
+  expires_at = (Get-Date).ToUniversalTime().AddHours(1).ToString("o")
+  reason = "Data-scope approval"
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Headers $adminHeaders -ContentType "application/json" `
+  -Uri "http://127.0.0.1:8000/api/trust/nodes/demo-cpu-worker/approve" -Body $approval
+```
+
+### Permission policy
+
+`backend/security/policy.py` provides the side-effect-free decision interface:
+
+```python
+from backend.security.policy import can_access_data
+
+decision = can_access_data(node.trust, task.data_class)  # optional now=...
+if not decision.allowed:
+    print(decision.reason.value)  # stable machine-readable reason
+```
+
+`PolicyDecision` contains `allowed`, `reason` (stable code), `task_data_class`, `trust_status`, `trust_version`, `allowed_data_classes`, and `expires_at`. Checks run in this fixed order; the first failure wins:
+
+| Check | Denied reason code |
+|---|---|
+| Unknown/invalid task classification | `unknown_data_class` |
+| Invalid trust object | `trust_state_invalid` |
+| Trust status not `trusted` (pending/untrusted/revoked) | `trust_status_not_trusted` |
+| Trust has no expiration | `trust_expiration_missing` |
+| Trust expiration is naive/invalid | `trust_expiration_invalid` |
+| Trust expired (`expires_at <= now`) | `trust_expired` |
+| Authorization list malformed | `authorization_invalid` |
+| Task class not explicitly authorized | `data_class_not_authorized` |
+| All checks pass | `allowed` |
+
+Examples:
+
+```python
+# Trusted, expires in 1 hour, authorized for public + internal.
+decision = can_access_data(trust, DataClassification.INTERNAL)  # allowed=True, reason="allowed"
+decision = can_access_data(trust, DataClassification.RESTRICTED)  # allowed=False, reason="data_class_not_authorized"
+# Revoked/expired/pending trust: allowed=False, reason="trust_status_not_trusted"/"trust_expired"/...
+# Unknown level such as "top-secret": allowed=False, reason="unknown_data_class"
+# Runtime status is not an input: offline/busy/degraded cannot grant data access.
+```
+
+### Integration with assignment and execution
+
+- `TaskService.submit_task` applies the classifier before storing/queueing, so ordinary Task API submissions cannot bypass classification. The effective class is then part of the scheduler's `TaskRequest`.
+- `backend/scheduler/trust_filter.py` now delegates Trust + data authorization to `can_access_data`, preserving the existing reason codes used by the scheduler, offer publication (`get_offer_for_worker`), and execution-grant authorization (`_authorize_start`). No second scheduler, API, or database was added.
+- A Worker without matching authorization is rejected during scheduling (visible as `data_class_not_authorized` in the scheduler decision and a rejected task if no Worker is eligible), gets no offer, and receives no new execution grant. Existing in-flight execution/result handling keeps its existing lifecycle rules.
+- Trust and Runtime remain independent: a runtime heartbeat change does not modify `allowed_data_classes`, and `can_access_data` reads only Trust state.
+
+Focused coverage lives in `tests/test_data_classification.py` and the data-classification cases in `tests/test_task_api.py`.
