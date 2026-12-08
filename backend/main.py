@@ -28,6 +28,7 @@ from backend.nodes.registry import NodeRegistry
 from backend.scheduler.engine import SchedulerEngine
 from backend.scheduler.router import SchedulerRouter
 from backend.scheduler.scorer import SchedulerScorer
+from backend.security.task_encryption import TaskCipher
 from backend.services.attempt_registry import AttemptRegistry
 from backend.services.execution import ExecutionDispatcher
 from backend.services.execution_runner import ExecutionRunner
@@ -66,7 +67,18 @@ async def _execution_lifespan(
                 repository.close()
                 raise
 
-        task_service = TaskService(TaskRegistry(), TaskQueue())
+        task_service = TaskService(
+            TaskRegistry(repository=repository),
+            TaskQueue(),
+            repository=repository,
+        )
+        if repository is not None:
+            try:
+                task_service.recover_from_repository()
+            except Exception:
+                repository.close()
+                raise
+
         dispatcher = ExecutionDispatcher(
             task_service=task_service,
             node_registry=app.state.node_registry,
@@ -143,6 +155,8 @@ def create_app(
     if active_repository is not None:
         try:
             active_repository.initialize()
+            if active_repository.task_cipher is None:
+                active_repository.configure_task_cipher(TaskCipher.from_env())
         except Exception:
             active_repository.close()
             raise

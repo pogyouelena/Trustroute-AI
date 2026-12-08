@@ -25,6 +25,7 @@ from backend.models.trust_state import DataClassification, TrustStatus
 from backend.nodes.registry import NodeRegistry, VersionConflict
 from backend.scheduler.engine import SchedulerEngine
 from backend.security.identity import generate_node_secret
+from backend.security.task_encryption import generate_task_encryption_key
 from tests.test_worker_handler_registry import agent_metrics
 from worker.agent import WorkerAgent
 
@@ -590,6 +591,10 @@ def test_application_without_database_url_keeps_no_repository(tmp_path, monkeypa
 def test_application_restart_recovers_nodes_offline_and_trust(tmp_path, monkeypatch):
     url = database_url(tmp_path, "application.db")
     monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv(
+        "TRUSTROUTE_TASK_ENCRYPTION_KEY",
+        generate_task_encryption_key(),
+    )
 
     first_app = create_app(
         node_secrets={},
@@ -634,6 +639,10 @@ def test_worker_reregisters_and_heartbeats_after_controller_restart(
 ):
     url = database_url(tmp_path, "worker-restart.db")
     monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv(
+        "TRUSTROUTE_TASK_ENCRYPTION_KEY",
+        generate_task_encryption_key(),
+    )
     secret = generate_node_secret()
     identity = make_identity()
 

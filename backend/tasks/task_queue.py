@@ -1,7 +1,7 @@
 import heapq
 from dataclasses import dataclass
-from itertools import count
 from threading import Lock
+from typing import Iterable
 
 
 class TaskAlreadyQueued(ValueError):
@@ -33,23 +33,90 @@ class TaskQueue:
     def __init__(self):
         self._heap: list[tuple[tuple[int, int], QueuedTask]] = []
         self._active: dict[str, QueuedTask] = {}
-        self._sequence = count()
+        self._next_sequence = 0
         self._lock = Lock()
 
-    def enqueue(self, task_id: str, priority: int) -> QueuedTask:
+    def _validate_priority(self, priority: int) -> None:
+        if type(priority) is not int or not 1 <= priority <= 10:
+            raise InvalidTaskPriority("priority must be an integer from 1 to 10")
+
+    def next_sequence(self) -> int:
+        """Reserve a monotonically increasing sequence for persistence.
+
+        The reservation happens under the queue lock. Sequence gaps are safe:
+        the database enforces uniqueness and ordering is by priority/sequence.
+        """
+        with self._lock:
+            sequence = self._next_sequence
+            self._next_sequence += 1
+            return sequence
+
+    def enqueue(
+        self,
+        task_id: str,
+        priority: int,
+        *,
+        sequence: int | None = None,
+    ) -> QueuedTask:
         """Insert an ID with a priority from 1 to 10 and return its entry."""
         if not isinstance(task_id, str) or not task_id.strip():
             raise ValueError("task_id must be a non-blank string")
-        if type(priority) is not int or not 1 <= priority <= 10:
-            raise InvalidTaskPriority("priority must be an integer from 1 to 10")
+        self._validate_priority(priority)
+
+        if sequence is not None:
+            if type(sequence) is not int or sequence < 0:
+                raise ValueError("sequence must be a non-negative integer")
 
         with self._lock:
             if task_id in self._active:
                 raise TaskAlreadyQueued(task_id)
-            entry = QueuedTask(task_id, priority, next(self._sequence))
+
+            if sequence is None:
+                sequence = self._next_sequence
+                self._next_sequence += 1
+            elif sequence >= self._next_sequence:
+                self._next_sequence = sequence + 1
+
+            entry = QueuedTask(task_id, priority, sequence)
             heapq.heappush(self._heap, (_dequeue_key(entry), entry))
             self._active[task_id] = entry
             return entry
+
+    def restore(self, entries: Iterable[QueuedTask]) -> None:
+        """Replace the queue with validated persisted entries.
+
+        Entry priority and sequence values are preserved exactly so queue
+        ordering survives Controller restarts. Duplicate tasks or sequences
+        are rejected before any in-memory state is changed.
+        """
+        restored: dict[str, QueuedTask] = {}
+        sequences: set[int] = set()
+
+        for entry in entries:
+            if not isinstance(entry, QueuedTask):
+                raise ValueError("restore requires QueuedTask entries")
+            if not isinstance(entry.task_id, str) or not entry.task_id.strip():
+                raise ValueError("task_id must be a non-blank string")
+            self._validate_priority(entry.priority)
+            if type(entry.sequence) is not int or entry.sequence < 0:
+                raise ValueError("sequence must be a non-negative integer")
+            if entry.task_id in restored:
+                raise TaskAlreadyQueued(entry.task_id)
+            if entry.sequence in sequences:
+                raise ValueError("duplicate queue sequence")
+            restored[entry.task_id] = entry
+            sequences.add(entry.sequence)
+
+        with self._lock:
+            self._active = restored
+            self._heap = [
+                (_dequeue_key(entry), entry)
+                for entry in restored.values()
+            ]
+            heapq.heapify(self._heap)
+            self._next_sequence = (
+                max(sequences) + 1 if sequences else 0
+            )
 
     def dequeue(self) -> QueuedTask | None:
         """Remove and return the next active entry, or None when empty."""

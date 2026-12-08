@@ -1,11 +1,30 @@
+from datetime import datetime, timezone
 from threading import RLock
 
+from backend.database.repository import (
+    RepositoryDataError,
+    RepositoryDuplicateTask,
+    SQLiteRepository,
+)
 from backend.models.task import TaskRequest, TaskStatus
 from backend.models.task_record import TaskRecord
 from backend.security.classifier import classify_task_data
-from backend.tasks.registry import TaskNotFound, TaskRegistry, TaskVersionConflict
+from backend.tasks.registry import (
+    TaskAlreadyExists,
+    TaskNotFound,
+    TaskRegistry,
+    TaskVersionConflict,
+)
 from backend.tasks.state_machine import InvalidTaskTransition
-from backend.tasks.task_queue import TaskQueue
+from backend.tasks.task_queue import QueuedTask, TaskQueue
+
+
+CONTROLLER_RESTART_ERROR_CODE = "controller_restart_execution_state_unknown"
+_UNSAFE_RECOVERY_STATUSES = frozenset({
+    TaskStatus.FILTERING,
+    TaskStatus.SCHEDULED,
+    TaskStatus.RUNNING,
+})
 
 
 class TaskService:
@@ -13,15 +32,61 @@ class TaskService:
 
     Compound operations are serialized through this service instance. Use one
     service for the pair; direct access to the components bypasses its lock.
+
+    When a repository is supplied, submissions atomically persist the task and
+    queue entry before publishing in memory, lifecycle transitions persist
+    before publishing, and startup recovery restores only safe queued work.
     """
 
-    def __init__(self, registry: TaskRegistry, queue: TaskQueue):
+    def __init__(
+        self,
+        registry: TaskRegistry,
+        queue: TaskQueue,
+        repository: SQLiteRepository | None = None,
+    ):
+        if repository is not None and not isinstance(repository, SQLiteRepository):
+            raise TypeError("repository must be a SQLiteRepository")
+        if repository is None:
+            repository = registry.repository
+        if repository is not None:
+            if registry.repository is None:
+                registry.attach_repository(repository)
+            elif registry.repository is not repository:
+                raise ValueError("TaskService and TaskRegistry repositories differ")
+
         self._registry = registry
         self._queue = queue
+        self._repository = repository
         self._lock = RLock()
 
+    @property
+    def repository(self) -> SQLiteRepository | None:
+        return self._repository
+
+    @property
+    def registry(self) -> TaskRegistry:
+        return self._registry
+
+    @property
+    def queue(self) -> TaskQueue:
+        return self._queue
+
+    def _has_execution_evidence(self, task: TaskRecord) -> bool:
+        """Return whether durable metadata proves prior execution activity."""
+        if task.status is not TaskStatus.QUEUED:
+            return False
+        if (
+            task.started_at is not None
+            or task.finished_at is not None
+            or task.result is not None
+            or task.selected_node_id is not None
+            or task.error_code is not None
+        ):
+            return True
+        return self._repository.has_attempt_evidence(task.task_id)
+
     def submit_task(self, request: TaskRequest) -> TaskRecord:
-        """Queue and register a new task, rolling back its entry if creation fails.
+        """Queue and register a new task, persisting it first when enabled.
 
         The persisted data classification is the most restrictive of the
         caller's declared class and the structured-metadata classification.
@@ -43,12 +108,39 @@ class TaskService:
             )
 
         record = TaskRecord(request=request.model_copy(deep=True), status=TaskStatus.QUEUED)
+
         with self._lock:
-            entry = self._queue.enqueue(record.task_id, record.request.priority)
+            if self._repository is None:
+                entry = self._queue.enqueue(record.task_id, record.request.priority)
+                try:
+                    return self._registry.create_task(record)
+                except Exception:
+                    self._queue.remove(entry.task_id)
+                    raise
+
+            sequence = self._queue.next_sequence()
             try:
+                self._repository.save_task_with_queue_entry(
+                    record,
+                    sequence=sequence,
+                    enqueued_at=datetime.now(timezone.utc),
+                )
+            except RepositoryDuplicateTask:
+                raise TaskAlreadyExists(record.task_id) from None
+
+            try:
+                self._queue.enqueue(
+                    record.task_id,
+                    record.request.priority,
+                    sequence=sequence,
+                )
                 return self._registry.create_task(record)
             except Exception:
-                self._queue.remove(entry.task_id)
+                self._queue.remove(record.task_id)
+                # The database task/queue pair was committed as one unit; if the
+                # in-memory publish fails, remove it rather than exposing an
+                # orphaned pending task. Cleanup failure is never swallowed.
+                self._repository.delete_task(record.task_id)
                 raise
 
     def get_task(self, task_id: str) -> TaskRecord:
@@ -86,7 +178,11 @@ class TaskService:
                     if self._queued_record(entry.task_id) is not None:
                         raise
                     self._queue.remove(entry.task_id)
-                    if isinstance(error, (TaskNotFound, TaskVersionConflict, InvalidTaskTransition)):
+                    if isinstance(error, (
+                        TaskNotFound,
+                        TaskVersionConflict,
+                        InvalidTaskTransition,
+                    )):
                         continue
                     raise
 
@@ -129,6 +225,118 @@ class TaskService:
                 task_id, expected_version, target_status, owner=owner,
                 publish_only=publish_only, **changes,
             )
+
+    def recover_from_repository(self) -> list[TaskRecord]:
+        """Restore safe pending work and fail unsafe interrupted work.
+
+        Only tasks proven to be queued with a matching queue entry are restored
+        to the live queue. Tasks in FILTERING, SCHEDULED, or RUNNING state may
+        have been offered/started and are marked failed with a stable recovery
+        code; they are never retried automatically.
+
+        All relationship/integrity validation happens before the in-memory
+        registry is hydrated, and the scheduler is not started until this method
+        completes.
+        """
+        repository = self._repository
+        if repository is None:
+            return []
+
+        tasks = repository.load_tasks()
+        entries = repository.load_pending_queue()
+
+        by_id: dict[str, TaskRecord] = {}
+        for task in tasks:
+            if task.task_id in by_id:
+                raise RepositoryDataError("Duplicate persisted task")
+            by_id[task.task_id] = task
+
+        unsafe_task_ids = {
+            task.task_id
+            for task in tasks
+            if (
+                task.status in _UNSAFE_RECOVERY_STATUSES
+                or self._has_execution_evidence(task)
+            )
+        }
+
+        queue_entry_ids: set[str] = set()
+        sequences: set[int] = set()
+
+        for entry in entries:
+            if entry.task_id in queue_entry_ids:
+                raise RepositoryDataError("Duplicate persisted queue task")
+            if entry.sequence in sequences:
+                raise RepositoryDataError("Duplicate persisted queue sequence")
+            queue_entry_ids.add(entry.task_id)
+            sequences.add(entry.sequence)
+
+            task = by_id.get(entry.task_id)
+            if task is None:
+                raise RepositoryDataError(
+                    "Persisted queue entry references a missing task"
+                )
+            if task.request.priority != entry.priority:
+                raise RepositoryDataError(
+                    "Persisted queue priority disagrees with task priority"
+                )
+            if task.task_id in unsafe_task_ids:
+                # An interrupted/execution-tainted task may still have an
+                # obsolete queue entry; recovery removes it and fails the task.
+                continue
+            if task.status is TaskStatus.QUEUED:
+                continue
+            raise RepositoryDataError(
+                "Non-pending task appears in the active queue"
+            )
+
+        queued_task_ids = {
+            task.task_id for task in tasks if task.status is TaskStatus.QUEUED
+        }
+        missing_entries = queued_task_ids - queue_entry_ids
+        if missing_entries:
+            raise RepositoryDataError(
+                "Queued task is missing its persisted queue entry"
+            )
+
+        safe_queued_ids = queued_task_ids - unsafe_task_ids
+
+        recovered: list[TaskRecord] = []
+        now = datetime.now(timezone.utc)
+        for task in tasks:
+            if task.task_id in unsafe_task_ids:
+                try:
+                    failed = task.with_updates(
+                        status=TaskStatus.FAILED,
+                        error_code=CONTROLLER_RESTART_ERROR_CODE,
+                        finished_at=now,
+                        updated_at=now,
+                        task_version=task.task_version + 1,
+                    )
+                except ValueError:
+                    raise RepositoryDataError(
+                        "Interrupted task cannot be recovered safely"
+                    ) from None
+                repository.update_task(
+                    failed,
+                    expected_version=task.task_version,
+                    remove_queue_entry=True,
+                )
+                recovered.append(failed)
+            else:
+                recovered.append(task)
+
+        self._registry.hydrate(recovered)
+        self._queue.restore([
+            QueuedTask(
+                task_id=entry.task_id,
+                priority=entry.priority,
+                sequence=entry.sequence,
+            )
+            for entry in entries
+            if entry.task_id in safe_queued_ids
+        ])
+        return [record.model_copy(deep=True) for record in recovered]
 
     def _queued_record(self, task_id: str) -> TaskRecord | None:
         try:

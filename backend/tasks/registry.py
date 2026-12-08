@@ -1,9 +1,14 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from threading import Lock, RLock
 
+from backend.database.repository import (
+    RepositoryTaskNotFound,
+    RepositoryTaskVersionConflict,
+    SQLiteRepository,
+)
 from backend.models.task import TaskStatus
 from backend.models.task_record import TaskRecord
 from backend.tasks.state_machine import prepare_transition
@@ -56,11 +61,47 @@ class TaskRegistry:
     the registry lock and deep-copy them after releasing it.
     """
 
-    def __init__(self):
+    def __init__(self, repository: SQLiteRepository | None = None):
+        if repository is not None and not isinstance(repository, SQLiteRepository):
+            raise TypeError("repository must be a SQLiteRepository")
         self._tasks: dict[str, TaskRecord] = {}
         self._task_locks: dict[str, Lock] = {}
         self._execution_owners: dict[str, object] = {}
         self._lock = RLock()
+        self._repository = repository
+
+    @property
+    def repository(self) -> SQLiteRepository | None:
+        return self._repository
+
+    def attach_repository(self, repository: SQLiteRepository) -> None:
+        """Attach persistence for lifecycle transitions.
+
+        Task submission remains a TaskService responsibility because it must
+        atomically persist the task and its queue entry together.
+        """
+        if not isinstance(repository, SQLiteRepository):
+            raise TypeError("repository must be a SQLiteRepository")
+        if self._repository is not None and self._repository is not repository:
+            raise ValueError("TaskRegistry already has a repository")
+        self._repository = repository
+
+    def hydrate(self, records: Iterable[TaskRecord]) -> None:
+        """Restore validated task records without writing to persistence."""
+        restored: dict[str, TaskRecord] = {}
+        for record in records:
+            if not isinstance(record, TaskRecord):
+                raise ValueError("hydrate requires TaskRecord entries")
+            if record.task_id in restored:
+                raise ValueError(f"Duplicate persisted task: {record.task_id}")
+            restored[record.task_id] = record.model_copy(deep=True)
+
+        with self._lock:
+            self._tasks = restored
+            self._task_locks = {
+                task_id: Lock() for task_id in restored
+            }
+            self._execution_owners.clear()
 
     def create_task(self, record: TaskRecord) -> TaskRecord:
         """Register a task and return a detached snapshot."""
@@ -198,6 +239,24 @@ class TaskRegistry:
             else:
                 updated = working.with_updates(**detached_changes)
                 snapshot = updated.model_copy(deep=True)
+
+            if self._repository is not None:
+                try:
+                    self._repository.update_task(
+                        updated,
+                        expected_version=current.task_version,
+                        remove_queue_entry=(
+                            updated.status is not TaskStatus.QUEUED
+                        ),
+                    )
+                except RepositoryTaskVersionConflict as error:
+                    raise TaskVersionConflict(
+                        task_id,
+                        error.expected_version,
+                        error.actual_version,
+                    ) from None
+                except RepositoryTaskNotFound:
+                    raise TaskNotFound(task_id) from None
 
             with self._lock:
                 if current_owner is None and execution_owner is not None:

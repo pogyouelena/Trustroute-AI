@@ -1142,9 +1142,121 @@ Without `DATABASE_URL`, `app.state.repository` is `None`, existing isolated test
 
 ### Current limitations
 
-- Task, Attempt, Receipt, Audit, and controller-epoch persistence are later Stage 4.6 steps; active tasks are not recovered in this stage.
+- Task, Attempt, Receipt, Audit, and controller-epoch persistence are later Stage 4.6 steps; active tasks are not recovered in this stage. (Stage 4.6.3 subsequently added Task/Queue persistence and encrypted task content; Attempt/Receipt/Audit/epoch persistence remain future work.)
 - Runtime metrics restored after restart are diagnostic only and are always OFFLINE until a new heartbeat.
-- Node removal/retention, schema migrations beyond version 1, multi-controller synchronization, and encryption at rest remain future work.
+- Node removal/retention, schema migrations beyond version 1, multi-controller synchronization, and database-wide encryption for non-task data remain future work. Task payload/result encryption was added in Stage 4.6.3.
 - A Controller process created but never entered through its lifespan holds an open database connection until the process exits.
 
 Focused coverage lives in `tests/test_persistence_nodes.py`; the database foundation suite remains `tests/test_database.py`.
+
+## Task & Queue persistence + encrypted payloads (Stage 4.6.3)
+
+When `DATABASE_URL` is configured, queued task submissions and their queue entries are now durable. This uses the existing `tasks` and `queue_entries` schema version 1; no table recreation or schema migration was required. Task and Queue persistence is wired only when `DATABASE_URL` is present; without it the Controller keeps the original in-memory behavior and does not require an encryption key.
+
+### Persistence dependency
+
+Task payload encryption uses **AES-256-GCM** from the `cryptography` package:
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+`requirements.txt` pins `cryptography==46.0.3` (plus `cffi`/`pycparser`). The encryption import is lazy, so an in-memory Controller/Worker still starts if the optional dependency is not installed; database-backed task persistence fails closed.
+
+### Required encryption key
+
+Set exactly one Base64-encoded 32-byte key in the Controller environment:
+
+```text
+TRUSTROUTE_TASK_ENCRYPTION_KEY=<base64 32-byte key>
+```
+
+Generate a key once (do not reuse the example value, and never commit it):
+
+```powershell
+python -c "import base64, secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"
+```
+
+Key rules:
+
+- Strict standard Base64 (`validate=True`), exactly 32 decoded bytes.
+- No default, hardcoded, generated-at-runtime, or SQLite-stored key; no weak derivation.
+- The key is never logged, returned by the API, or written to the database.
+- If `DATABASE_URL` is configured and the key is missing or invalid, application startup fails closed. When persistence is disabled, no key is required.
+- Preserve the same key across Controller restarts; persisted task payloads and results cannot be decrypted without it. Losing the key makes persisted tasks unreadable (recovery fails closed); it does not expose plaintext.
+- The envelope is versioned and the AAD includes the envelope version, purpose, task ID, and task type, which leaves room for a future key-rotation/re-encryption step. This stage does **not** implement key rotation; rotate only with an explicit offline migration.
+
+### Encrypted envelope and AAD
+
+Each task request and task result is serialized from the canonical Pydantic models, then encrypted before SQLite sees it. The existing `request_json` / `result_json` TEXT columns hold a JSON envelope:
+
+```json
+{
+  "version": 1,
+  "algorithm": "AES-256-GCM",
+  "purpose": "request",
+  "task_id": "...",
+  "task_type": "classification",
+  "nonce": "<base64 12-byte random nonce>",
+  "ciphertext": "<base64>"
+}
+```
+
+- Nonce: `os.urandom(12)`, fresh for every write; ciphertexts of identical payloads differ.
+- AAD binds version, purpose (`request`/`result`), task ID, and task type. Envelopes cannot be transplanted between tasks, purposes, or task types.
+- Reading parses and validates the envelope, authenticates/decrypts with the configured key, validates the canonical `TaskRequest`/`TaskResult`, and checks row identity before returning data. Corrupt ciphertext, wrong keys, invalid nonces, invalid JSON, and AAD mismatches fail closed as persisted-record errors.
+- No plaintext fallback exists: task persist/load methods require a configured cipher. User/model content (prompts, payloads, result output, error messages) is encrypted for every data class, including PUBLIC. Task ID, task type, status, priority, timestamps, selected node, and stable error codes remain non-sensitive lifecycle metadata.
+
+### Repository boundary
+
+Typed methods in `SQLiteRepository`:
+
+- `save_task(record)` / `save_task_with_queue_entry(record, sequence=..., enqueued_at=...)`
+- `get_task(task_id)` / `list_tasks(status=None)` / `load_tasks()`
+- `update_task(record, expected_version=..., remove_queue_entry=...)`
+- `update_task_and_queue(...)` / `delete_task_queue_entry(task_id)` / `delete_task(task_id)`
+- `enqueue_task(...)` / `dequeue_task()` / `list_queue_entries()` / `load_pending_queue()` / `restore_queue(...)`
+- `has_attempt_evidence(task_id)` (read-only recovery guard; Attempt persistence itself is not implemented in this stage)
+
+`request_json` and `result_json` are encrypted envelopes; queue entries store only task ID, priority, sequence, and enqueue time. Task and queue creation commit in one transaction; status changes and queue-entry removal happen in the same transaction as the optimistic task-version update.
+
+### Queue ordering and atomicity
+
+- Ordering remains **priority DESC, sequence ASC** in both memory and SQLite.
+- `TaskQueue` supports explicit sequence reservation and `restore(entries)` for startup; restored sequence values preserve FIFO order, and new submissions continue after the highest restored sequence.
+- Queue sequence has a database `UNIQUE` constraint; concurrent submissions through one Controller reserve distinct sequences.
+- A queued task and its queue entry are inserted atomically. A queue insertion failure rolls back the task row.
+- Claim/status changes are conditional on `task_version`; the task update and queue-entry deletion share one transaction.
+
+### TaskService behavior
+
+- Submission classifies the payload exactly as before, builds the canonical `TaskRecord` (QUEUED), atomically persists task + queue entry, commits, then publishes to the in-memory TaskRegistry and TaskQueue. Database failure prevents enqueue/registration/scheduling.
+- Lifecycle transitions (FILTERING, SCHEDULED, RUNNING, COMPLETED, FAILED, REJECTED, CANCELLED, plus cancellation) persist before the in-memory record is replaced. Persistence version conflicts map to the existing `TaskVersionConflict`; database failures are never ignored.
+- Task IDs, priorities, task type, classification, required capabilities, GPU requirements, and duplicate-submission protection are unchanged.
+- The scheduling algorithm, PolicyEngine, Secure Scheduler, and resource-reservation semantics are unchanged.
+
+### Restart recovery
+
+Before the ExecutionRunner starts, the Controller loads and validates all persisted tasks and queue entries:
+
+- Safe pending tasks: `QUEUED` with a matching queue entry, matching priority, no started/result/selected/error evidence, and no persisted attempt evidence are restored to the queue with their original sequence and priority.
+- Unsafe interrupted tasks: `FILTERING`, `SCHEDULED`, `RUNNING`, or a QUEUED task with execution evidence are **not requeued**. They are marked `FAILED` with `error_code = controller_restart_execution_state_unknown`, receive a finished timestamp/version bump, and their queue entries are removed.
+- `COMPLETED`, `FAILED`, `CANCELLED`, and `REJECTED` tasks keep their terminal state/error information. Completed results remain queryable through the existing Task API.
+- Integrity failures abort startup before scheduling: missing task for a queue entry, invalid encrypted/JSON data, queue priority mismatch, duplicate queue sequence, non-pending terminal task in the active queue, queued task missing its queue entry, or invalid persisted task relationships.
+- No automatic retry of potentially started work is performed.
+
+### Lifecycle and API compatibility
+
+- `create_app()` configures `TaskCipher` when persistence is enabled; missing/invalid key aborts startup. The execution lifespan initializes the database/repository, hydrates nodes, recovers/validates tasks and queue entries, and only then constructs the dispatcher and starts the runner.
+- Shutdown stops the runner, completes application-managed scheduling work, and closes SQLite resources. Repeated lifespan entry reloads the same persisted state without duplicating tasks or queue entries.
+- Existing Task API endpoints and authentication are unchanged: POST submission, GET status, GET result, GET attempt. Status responses expose no payload or key; historical statuses/results remain queryable after restart. Attempt/receipt data itself is not persisted in this stage.
+
+### Current limitations
+
+- Attempt, Receipt, execution-history, and SQLite Audit persistence remain future work; interrupted tasks cannot be resumed and are failed closed.
+- No automatic retry, task migration between Controllers, or multi-controller sequence coordination.
+- Key rotation and re-encryption tooling are not implemented; losing the key makes persisted task content unrecoverable.
+- Cancellation API redesign, new scheduler algorithms, Worker protocol changes, and distributed controllers are out of scope.
+- Queue sequence uniqueness is enforced per database; multiple Controllers sharing one SQLite file are not a supported deployment.
+
+Focused coverage lives in `tests/test_persistence_tasks.py`; database and node suites remain `tests/test_database.py` and `tests/test_persistence_nodes.py`.
