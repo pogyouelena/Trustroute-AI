@@ -276,9 +276,14 @@ stopped, and preserve the task-encryption key separately.
 | `/health` shows waiting/queue reason | Inspect `execution_state`, `recovery_admission`, and `queue_waiting_reason`; detailed Worker admission is admin-only. |
 | Encrypted records cannot be read after restart | Wrong or missing `TRUSTROUTE_TASK_ENCRYPTION_KEY`. The key is not recoverable from SQLite. |
 
-## 10. Future LAN deployment (not validated)
+## 10. LAN deployment foundation (Stage 5.1)
 
-The following is a deployment prerequisite note, not a completed capability:
+Stage 5.1 adds secure LAN deployment validation helpers, PowerShell wrappers and
+the operator guide at [lan-deployment.md](lan-deployment.md). Physical two-host
+LAN connectivity, SSH-server setup and TLS reverse-proxy setup are not yet
+verified and were not performed.
+
+Prerequisite summary:
 
 - Controller bind address/port must be chosen and network access restricted to
   intended Worker hosts.
@@ -293,4 +298,6 @@ The following is a deployment prerequisite note, not a completed capability:
 - Physical two-machine connectivity, latency, routing and failure behavior have
   not yet been accepted.
 
-See [stage-4-handover.md](stage-4-handover.md) for the Stage 5 readiness split.
+See [stage-4-handover.md](stage-4-handover.md) for the Stage 5 readiness split
+and [lan-deployment.md](lan-deployment.md) for the current Stage 5.1 topology,
+transport decision, exact commands and blockers.

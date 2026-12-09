@@ -6,8 +6,10 @@ runtime policy, schedules Tasks by verified capability and resource state,
 coordinates execution, and durably records execution and security history in
 SQLite.
 
-**Current status:** Stage 4 MVP complete for the verified local single-Controller
-deployment. Stage 5 (physical LAN/distributed deployment) has not started.
+**Current status:** Stage 4 local single-Controller MVP is complete. Stage 5.1
+secure LAN deployment foundation is implemented and locally validated; physical
+two-host LAN deployment and secure tunnel/TLS setup are not yet verified. Stage
+5.2 has not started.
 
 ## Core problem
 
@@ -230,6 +232,16 @@ PyTorch; targeted CUDA suites were run separately. See
 [docs/testing.md](docs/testing.md) for exact skip reasons, commands and test
 environment.
 
+Stage 5.1 focused deployment validation:
+
+```text
+LAN deployment helper tests: 11 passed
+Stage 5.1 local loopback smoke: PASS (not a physical LAN test)
+```
+
+See [docs/lan-deployment.md](docs/lan-deployment.md) for the secure LAN topology,
+transport prerequisites, operator commands and physical-test status.
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests/ -q
 .\.venv\Scripts\python.exe -m pytest tests/test_controller_crash_recovery.py -q
@@ -251,6 +263,15 @@ D:\Coding\python.exe -m pytest tests/test_multi_worker_integration.py -q
   crash guarantees.
 - [Testing](docs/testing.md) — CPU/CUDA test commands, verified results, skipped
   tests and smoke test.
+- [LAN Deployment](docs/lan-deployment.md) — Stage 5.1 secure two-host topology,
+  final SSH/TLS prerequisites, firewall allowlists, operator commands and
+  physical verification status.
+- [Windows Controller Deployment](docs/windows-controller-deployment.md) —
+  Windows-specific Controller, OpenSSH Server, firewall, Trust approval and
+  cross-device task acceptance.
+- [macOS CPU Worker Deployment](docs/macos-cpu-worker-deployment.md) —
+  macOS-specific Python environment, SSH tunnel, Worker registration and remote
+  task acceptance.
 - [Stage 4 Handover](docs/stage-4-handover.md) — final acceptance matrix,
   limitations register and Stage 5 readiness split.
 - [Worker API inspection](worker_api_inspection.txt) — preserved protocol
@@ -283,8 +304,9 @@ D:\Coding\python.exe -m pytest tests/test_multi_worker_integration.py -q
 - Audit/business commits are separate and not atomic.
 - Audit schema v1 has no Task ID/Controller epoch columns and no public audit
   query API.
-- Physical LAN/multi-device deployment and the full CUDA-suite regression are not
-  yet verified.
+- Physical LAN/multi-device deployment is not yet verified; Stage 5.1 SSH/TLS
+  transport has not been validated between two physical hosts.
+- Full CUDA-suite regression is not yet verified; targeted CUDA suites were run.
 
 The concise classification is in
 [docs/stage-4-handover.md](docs/stage-4-handover.md); the detailed operational
@@ -294,5 +316,8 @@ contract is in [docs/persistence-recovery.md](docs/persistence-recovery.md).
 
 Stage 4.6 functional modules, real-process crash recovery, SQLite audit
 integration, final CPU regression, targeted CUDA validation and bounded local
-smoke testing are complete. The local single-Controller MVP is ready for final
-review/release. Stage 5 LAN deployment and distributed features have not started.
+smoke testing are complete. Stage 5.1 added deployment validators, safe
+PowerShell wrappers and secure LAN operator documentation; helper tests and a
+local loopback smoke test passed. Physical two-host LAN deployment remains
+blocked on secondary-host access, SSH/TLS prerequisites and operator firewall
+approval. Stage 5.2 has not started.
